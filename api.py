@@ -1,6 +1,8 @@
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, status, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+import asyncio
 import json
 import os
 import uuid
@@ -10,7 +12,8 @@ from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
 from typing import Optional
 from pydantic import BaseModel
-from database import init_db, BotState, TradeHistory, AppConfig, User, Notification
+from database import init_db, BotState, TradeHistory, AppConfig, User, Notification, OfficeDecisionLog
+from mixa_ai import MixaAI
 
 app = FastAPI(title="Indodax AutoTrade API (SaaS Edition)")
 
@@ -216,6 +219,7 @@ def get_bot_status(user_id: str = Depends(verify_token)):
                 "trailing_buy_pct": state.trailing_buy_pct,
                 "use_whale_radar": bool(state.use_whale_radar),
                 "use_autotune": bool(state.use_autotune),
+                "cooldown_remaining_minutes": cooldown_remaining_minutes,
                 "last_update": state.last_update.isoformat() if state.last_update else None
             })
         return result
@@ -783,3 +787,409 @@ def get_admin_dashboard(user_id: str = Depends(verify_token)):
         }
     finally:
         db.close()
+
+
+# ==========================================
+# MIXA 3D TRADING OFFICE ENDPOINTS (ADDITIVE)
+# ==========================================
+
+def _verify_raw_token(token: str) -> str:
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        user_id = payload.get("sub")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Token tidak valid")
+        return user_id
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token kedaluwarsa")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Token tidak valid")
+
+
+def _build_office_snapshot(db, user_id: str) -> dict:
+    from database import get_wib_time
+
+    cooldown_hours = float(os.getenv("COOLDOWN_HOURS", 2.0))
+    states = db.query(BotState).filter_by(user_id=user_id).all()
+    active_states = [s for s in states if s.is_active == 1]
+
+    init_conf = db.query(AppConfig).filter_by(user_id=user_id, key="initial_balance").first()
+    initial_balance = float(init_conf.value) if init_conf and init_conf.value else 0.0
+
+    screener_conf = db.query(AppConfig).filter_by(user_id=user_id, key="auto_screener_enabled").first()
+    auto_screener = bool(screener_conf and screener_conf.value == "1")
+
+    idr_balance = 0.0
+    crypto_value = 0.0
+    if states:
+        try:
+            first_bal = json.loads(states[0].balances) if states[0].balances else {}
+            idr_balance = float(first_bal.get("IDR", 0.0) or 0.0)
+        except Exception:
+            idr_balance = 0.0
+
+    cooldown_count = 0
+    buy_signals = []
+    sell_signals = []
+    recommendations = []
+    coin_summaries = []
+
+    for state in active_states:
+        bal = {}
+        try:
+            bal = json.loads(state.balances) if state.balances else {}
+        except Exception:
+            bal = {}
+
+        base_coin = state.symbol.split("/")[0]
+        coin_amt = float(bal.get(base_coin, 0.0) or 0.0)
+        price = float(state.current_price or 0.0)
+        entry = float(state.entry_price or 0.0)
+        crypto_value += coin_amt * price
+
+        pnl_pct = ((price - entry) / entry * 100.0) if (entry > 0 and price > 0) else 0.0
+
+        cooldown_mins = 0
+        last_sell = (
+            db.query(TradeHistory)
+            .filter(TradeHistory.user_id == user_id, TradeHistory.symbol == state.symbol, TradeHistory.action == "SELL")
+            .order_by(TradeHistory.timestamp.desc())
+            .first()
+        )
+        if last_sell and last_sell.timestamp:
+            elapsed = (get_wib_time() - last_sell.timestamp).total_seconds()
+            if elapsed < cooldown_hours * 3600:
+                cooldown_mins = int((cooldown_hours * 3600 - elapsed) / 60)
+                if cooldown_mins > 0:
+                    cooldown_count += 1
+
+        if state.signal == "BUY":
+            buy_signals.append(state.symbol)
+        elif state.signal == "SELL":
+            sell_signals.append(state.symbol)
+
+        coin_summaries.append({
+            "symbol": state.symbol,
+            "price": price,
+            "signal": state.signal or "HOLD",
+            "pnl_pct": round(pnl_pct, 2),
+            "cooldown_mins": cooldown_mins,
+            "strategy": state.strategy or "MA Crossover",
+        })
+
+        # Rekomendasi keputusan berbasis kondisi aktual
+        if coin_amt > 0 and pnl_pct >= 2.0 and not state.use_trailing_stop:
+            recommendations.append({
+                "id": f"ts-{state.symbol}",
+                "symbol": state.symbol,
+                "role": "Risk Officer",
+                "agent_id": "risk_officer",
+                "action_type": "enable_trailing_stop",
+                "severity": "medium",
+                "title": f"Kunci Profit {state.symbol} (+{pnl_pct:.2f}%)",
+                "summary": f"Posisi sedang profit +{pnl_pct:.2f}%, tetapi Trailing Stop belum aktif. Aktifkan proteksi 2% untuk mengamankan keuntungan.",
+                "params": {"trailing_stop_pct": 2.0},
+            })
+        if not state.use_whale_radar:
+            recommendations.append({
+                "id": f"wr-{state.symbol}",
+                "symbol": state.symbol,
+                "role": "Risk Officer",
+                "agent_id": "risk_officer",
+                "action_type": "enable_whale_radar",
+                "severity": "low",
+                "title": f"Aktifkan Whale Radar ({state.symbol})",
+                "summary": f"Pantau anomali volume & order besar otomatis pada {state.symbol} untuk mencegah jebakan likuiditas.",
+                "params": {},
+            })
+        if coin_amt > 0 and pnl_pct <= -3.0 and not state.use_dca:
+            recommendations.append({
+                "id": f"dca-{state.symbol}",
+                "symbol": state.symbol,
+                "role": "Execution Trader",
+                "agent_id": "execution_trader",
+                "action_type": "enable_dca",
+                "severity": "high",
+                "title": f"Evaluasi DCA untuk {state.symbol} ({pnl_pct:.2f}%)",
+                "summary": f"Harga turun {pnl_pct:.2f}% dari entry. Aktifkan DCA bertahap (step 3%, max 3 order) untuk menurunkan harga rata-rata.",
+                "params": {"dca_max_orders": 3, "dca_step_pct": 3.0},
+            })
+        if not state.use_autotune:
+            recommendations.append({
+                "id": f"at-{state.symbol}",
+                "symbol": state.symbol,
+                "role": "Quant Researcher",
+                "agent_id": "quant_researcher",
+                "action_type": "enable_autotune",
+                "severity": "low",
+                "title": f"Aktifkan Autopilot 4J ({state.symbol})",
+                "summary": f"Izinkan Quant Lab menyetel TP/SL {state.symbol} otomatis tiap 4 jam berdasarkan volatilitas ATR.",
+                "params": {},
+            })
+
+    total_asset = idr_balance + crypto_value
+    global_pnl_pct = ((total_asset - initial_balance) / initial_balance * 100.0) if initial_balance > 0 else 0.0
+
+    if cooldown_count > 0:
+        mood = "caution"
+    elif len(sell_signals) > len(buy_signals) or global_pnl_pct <= -1.5:
+        mood = "bearish"
+    elif len(buy_signals) > 0 or global_pnl_pct >= 0.5:
+        mood = "bullish"
+    else:
+        mood = "neutral"
+
+    try:
+        import psutil
+        cpu_pct = round(psutil.cpu_percent(interval=None), 1)
+        ram_pct = round(psutil.virtual_memory().percent, 1)
+    except Exception:
+        cpu_pct = 0.0
+        ram_pct = 0.0
+
+    notifs = (
+        db.query(Notification)
+        .filter_by(user_id=user_id)
+        .order_by(Notification.timestamp.desc())
+        .limit(5)
+        .all()
+    )
+    latest_insight = active_states[0].mixa_insight if active_states and active_states[0].mixa_insight else "Menunggu analisis MIXA AI..."
+    latest_coin = active_states[0].symbol if active_states else "-"
+
+    recent_decisions_rows = (
+        db.query(OfficeDecisionLog)
+        .filter_by(user_id=user_id)
+        .order_by(OfficeDecisionLog.timestamp.desc())
+        .limit(8)
+        .all()
+    )
+
+    agents = [
+        {
+            "id": "fund_manager",
+            "name": "Fund Manager",
+            "role": "Owner / Decision Lead",
+            "state": "briefing" if len(recommendations) > 0 else "monitoring",
+            "coin_symbol": latest_coin,
+            "headline": f"Total Aset Rp {total_asset:,.0f} ({global_pnl_pct:+.2f}%) | {len(recommendations)} usulan tim",
+        },
+        {
+            "id": "mixa_strategist",
+            "name": "MIXA Strategist",
+            "role": "Chief Market Strategist",
+            "state": "executing" if (buy_signals or sell_signals) else "monitoring",
+            "coin_symbol": latest_coin,
+            "headline": latest_insight,
+        },
+        {
+            "id": "execution_trader",
+            "name": "Execution Trader",
+            "role": "Technical & Indodax Desk",
+            "state": "executing" if (buy_signals or sell_signals) else "monitoring",
+            "coin_symbol": buy_signals[0] if buy_signals else (sell_signals[0] if sell_signals else latest_coin),
+            "headline": f"{len(active_states)} koin aktif | Sinyal BUY: {len(buy_signals)}, SELL: {len(sell_signals)}",
+        },
+        {
+            "id": "risk_officer",
+            "name": "Risk Officer",
+            "role": "Whale Radar & Drawdown Guard",
+            "state": "alert" if (cooldown_count > 0 or global_pnl_pct <= -1.5) else "monitoring",
+            "coin_symbol": latest_coin,
+            "headline": f"Cooldown: {cooldown_count} koin | Whale Radar aktif: {sum(1 for s in active_states if s.use_whale_radar)}/{len(active_states)}",
+        },
+        {
+            "id": "news_scout",
+            "name": "News Scout",
+            "role": "RSS Sentiment & Auto-Screener",
+            "state": "monitoring",
+            "coin_symbol": latest_coin,
+            "headline": f"Auto-Screener: {'AKTIF' if auto_screener else 'MANUAL'} | Berita & sentimen terpantau",
+        },
+        {
+            "id": "quant_researcher",
+            "name": "Quant Researcher",
+            "role": "Backtest & Autotune 4J",
+            "state": "monitoring",
+            "coin_symbol": latest_coin,
+            "headline": f"Autotune aktif pada {sum(1 for s in active_states if s.use_autotune)}/{len(active_states)} koin",
+        },
+        {
+            "id": "ops_engineer",
+            "name": "Ops Engineer",
+            "role": "Indodax Bridge & Server Telemetry",
+            "state": "alert" if (cpu_pct > 85 or ram_pct > 85) else "monitoring",
+            "coin_symbol": "-",
+            "headline": f"Server CPU {cpu_pct}% | RAM {ram_pct}% | Notifikasi terbaru: {len(notifs)}",
+        },
+    ]
+
+    return {
+        "timestamp": get_wib_time().isoformat(),
+        "mood": mood,
+        "total_asset_idr": round(total_asset, 0),
+        "initial_balance": round(initial_balance, 0),
+        "global_pnl_pct": round(global_pnl_pct, 2),
+        "active_coins_count": len(active_states),
+        "cooldown_count": cooldown_count,
+        "coins": coin_summaries,
+        "agents": agents,
+        "recommendations": recommendations[:5],
+        "notifications": [
+            {"id": n.id, "message": n.message, "type": n.type, "timestamp": n.timestamp.isoformat() if n.timestamp else None}
+            for n in notifs
+        ],
+        "recent_decisions": [
+            {
+                "id": d.id,
+                "symbol": d.symbol,
+                "role": d.role,
+                "action_type": d.action_type,
+                "summary": d.summary,
+                "status": d.status,
+                "timestamp": d.timestamp.isoformat() if d.timestamp else None,
+            }
+            for d in recent_decisions_rows
+        ],
+    }
+
+
+@app.get("/api/office/briefing")
+def get_office_briefing(user_id: str = Depends(verify_token)):
+    db = Session()
+    try:
+        return _build_office_snapshot(db, user_id)
+    finally:
+        db.close()
+
+
+class OfficeAskRequest(BaseModel):
+    role: str = "Chief Market Strategist"
+    question: str
+    symbol: Optional[str] = None
+
+
+@app.post("/api/office/ask")
+def ask_office_agent(req: OfficeAskRequest, user_id: str = Depends(verify_token)):
+    db = Session()
+    try:
+        snapshot = _build_office_snapshot(db, user_id)
+        model_conf = db.query(AppConfig).filter_by(user_id=user_id, key="gemini_model").first()
+        model_name = model_conf.value if model_conf and model_conf.value else "gemini-2.5-flash"
+
+        lines = [
+            f"Mood Kantor: {snapshot['mood'].upper()}",
+            f"Total Aset: Rp {snapshot['total_asset_idr']:,.0f} (Global PnL: {snapshot['global_pnl_pct']:+.2f}%)",
+            f"Koin Aktif ({snapshot['active_coins_count']}): " + ", ".join(
+                f"{c['symbol']} Rp {c['price']:,.0f} [{c['signal']}, PnL {c['pnl_pct']:+.2f}%]"
+                for c in snapshot["coins"][:6]
+            ),
+        ]
+        if req.symbol:
+            lines.append(f"Fokus Koin Diminta: {req.symbol}")
+
+        ai = MixaAI()
+        consensus = ai.get_office_consensus("\n".join(lines), req.question, req.role, model_name=model_name)
+        return {"role": req.role, "question": req.question, "consensus": consensus}
+    finally:
+        db.close()
+
+
+class OfficeDecisionRequest(BaseModel):
+    symbol: str
+    action_type: str
+    role: str = "Risk Officer"
+    summary: str = ""
+    approve: bool = True
+    params: Optional[dict] = None
+
+
+@app.post("/api/office/decision")
+def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(verify_token)):
+    db = Session()
+    try:
+        params = req.params or {}
+        applied_message = "Usulan diabaikan oleh Fund Manager."
+
+        if req.approve:
+            state = db.query(BotState).filter_by(user_id=user_id, symbol=req.symbol).first()
+            if not state:
+                raise HTTPException(status_code=404, detail=f"Koin {req.symbol} tidak ditemukan")
+
+            if req.action_type == "enable_trailing_stop":
+                state.use_trailing_stop = 1
+                state.trailing_stop_pct = float(params.get("trailing_stop_pct", 2.0))
+                applied_message = f"Trailing Stop {state.trailing_stop_pct}% diaktifkan pada {req.symbol}."
+            elif req.action_type == "enable_whale_radar":
+                state.use_whale_radar = 1
+                applied_message = f"Whale Radar diaktifkan pada {req.symbol}."
+            elif req.action_type == "enable_dca":
+                state.use_dca = 1
+                state.dca_max_orders = int(params.get("dca_max_orders", 3))
+                state.dca_step_pct = float(params.get("dca_step_pct", 3.0))
+                applied_message = f"DCA (max {state.dca_max_orders} order, step {state.dca_step_pct}%) diaktifkan pada {req.symbol}."
+            elif req.action_type == "enable_autotune":
+                state.use_autotune = 1
+                applied_message = f"Autopilot 4 Jam diaktifkan pada {req.symbol}."
+            elif req.action_type == "toggle_bot_active":
+                state.is_active = 0 if state.is_active == 1 else 1
+                applied_message = f"Status bot {req.symbol} diubah menjadi {'AKTIF' if state.is_active == 1 else 'NONAKTIF'}."
+            elif req.action_type == "adjust_tp_sl":
+                if "take_profit_pct" in params:
+                    state.take_profit_pct = float(params["take_profit_pct"])
+                if "stop_loss_pct" in params:
+                    state.stop_loss_pct = float(params["stop_loss_pct"])
+                applied_message = f"TP/SL {req.symbol} diperbarui ({state.take_profit_pct}% / {state.stop_loss_pct}%)."
+            else:
+                applied_message = f"Aksi {req.action_type} dicatat."
+
+            db.add(Notification(
+                user_id=user_id,
+                message=f"[3D Office - {req.role}] {applied_message}",
+                type="success",
+            ))
+
+        db.add(OfficeDecisionLog(
+            user_id=user_id,
+            symbol=req.symbol,
+            role=req.role,
+            action_type=req.action_type,
+            summary=req.summary or applied_message,
+            status="approved" if req.approve else "dismissed",
+        ))
+        db.commit()
+
+        return {
+            "status": "approved" if req.approve else "dismissed",
+            "message": applied_message,
+            "snapshot": _build_office_snapshot(db, user_id),
+        }
+    finally:
+        db.close()
+
+
+@app.get("/api/office/stream")
+async def stream_office_events(token: str = Query(...)):
+    user_id = _verify_raw_token(token)
+
+    async def event_generator():
+        while True:
+            db = Session()
+            try:
+                snapshot = _build_office_snapshot(db, user_id)
+                yield f"data: {json.dumps(snapshot)}\n\n"
+            except Exception as e:
+                yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            finally:
+                db.close()
+            await asyncio.sleep(4)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

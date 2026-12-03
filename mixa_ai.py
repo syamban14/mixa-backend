@@ -159,3 +159,84 @@ Contoh:
                     return {"signal": "HOLD", "reason": "Koneksi satelit AI terganggu."}
                     
         return {"signal": "HOLD", "reason": "AI gagal merespons setelah 3 kali percobaan."}
+
+    def get_office_consensus(self, context_text: str, question: str, role: str, model_name: str = "gemini-2.5-flash") -> dict:
+        """Menghasilkan laporan konsensus terstruktur untuk panel interaktif 3D Trading Office."""
+        import json
+
+        fallback = {
+            "summary": "Tim Trading Office memantau kondisi portofolio & volatilitas secara real-time. Gunakan Trailing Stop dan Whale Radar sebelum mengambil posisi baru.",
+            "sentiment": "NEUTRAL",
+            "confidence": 65,
+            "recommended_action": "Pantau level entry dan jaga manajemen risiko sesuai rencana.",
+            "risk_note": "Pastikan stop loss & cooldown aktif agar tidak overtrading.",
+            "agent_votes": {
+                "technical_trader": "HOLD",
+                "news_scout": "NEUTRAL",
+                "risk_officer": "GUARDED",
+            },
+        }
+
+        if not self.api_key:
+            fallback["summary"] = "Mode analitik lokal aktif (GEMINI_API_KEY belum terisi di server). Data portofolio tetap dipantau secara real-time."
+            return fallback
+
+        url = f"{self.base_url.format(model_name)}?key={self.api_key}"
+        prompt = f"""
+Anda adalah {role} di dalam MIXA 3D Trading Office (tim analis kuantitatif kripto Indodax).
+Jawab pertanyaan Fund Manager (pemilik) berdasarkan data portofolio live di bawah ini.
+
+KONTEKS PORTOFOLIO & MARKET LIVE:
+{context_text}
+
+PERTANYAAN FUND MANAGER:
+{question}
+
+KELUARKAN HANYA JSON VALID TANPA MARKDOWN DENGAN FORMAT PERSIS INI:
+{{
+  "summary": "Laporan ringkas maksimal 2 kalimat tajam dalam Bahasa Indonesia.",
+  "sentiment": "BULLISH",
+  "confidence": 75,
+  "recommended_action": "Saran aksi konkret maksimal 1 kalimat.",
+  "risk_note": "Catatan manajemen risiko maksimal 1 kalimat.",
+  "agent_votes": {{
+    "technical_trader": "BUY",
+    "news_scout": "NEUTRAL",
+    "risk_officer": "SAFE"
+  }}
+}}
+Nilai sentiment harus salah satu dari: BULLISH, BEARISH, NEUTRAL, CAUTION.
+Nilai confidence berupa angka bulat 0 sampai 100.
+"""
+        payload = {"contents": [{"parts": [{"text": prompt}]}]}
+
+        try:
+            response = requests.post(url, headers={'Content-Type': 'application/json'}, json=payload, timeout=18)
+            response.raise_for_status()
+            data = response.json()
+            if 'candidates' in data and len(data['candidates']) > 0:
+                raw = data['candidates'][0]['content']['parts'][0]['text'].strip()
+                raw = raw.replace("```json", "").replace("```", "").strip()
+                parsed = json.loads(raw)
+                sentiment = str(parsed.get("sentiment", "NEUTRAL")).upper()
+                if sentiment not in ("BULLISH", "BEARISH", "NEUTRAL", "CAUTION"):
+                    sentiment = "NEUTRAL"
+                conf = int(parsed.get("confidence", 70))
+                conf = max(0, min(100, conf))
+                votes = parsed.get("agent_votes") or {}
+                return {
+                    "summary": str(parsed.get("summary") or fallback["summary"]),
+                    "sentiment": sentiment,
+                    "confidence": conf,
+                    "recommended_action": str(parsed.get("recommended_action") or fallback["recommended_action"]),
+                    "risk_note": str(parsed.get("risk_note") or fallback["risk_note"]),
+                    "agent_votes": {
+                        "technical_trader": str(votes.get("technical_trader", "HOLD")).upper(),
+                        "news_scout": str(votes.get("news_scout", "NEUTRAL")).upper(),
+                        "risk_officer": str(votes.get("risk_officer", "SAFE")).upper(),
+                    },
+                }
+        except Exception as e:
+            logging.warning(f"Fallback office consensus dipakai: {e}")
+
+        return fallback

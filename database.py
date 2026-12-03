@@ -88,6 +88,18 @@ class TradeHistory(Base):
     pnl_pct = Column(Float, nullable=True) # Persentase profit/rugi jika action == SELL
     timestamp = Column(DateTime, default=get_wib_time)
 
+# Tabel Keputusan Interaktif 3D Trading Office (Additive, aman untuk DB produksi)
+class OfficeDecisionLog(Base):
+    __tablename__ = 'office_decisions'
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String, index=True, default='admin@mixa.ai')
+    symbol = Column(String, index=True)
+    role = Column(String)
+    action_type = Column(String)
+    summary = Column(String)
+    status = Column(String, default='approved') # approved | dismissed
+    timestamp = Column(DateTime, default=get_wib_time)
+
 def init_db(db_url="sqlite:///data/trading.db"):
     """Inisialisasi koneksi Database. Bisa baca dari .env jika kelak pindah ke PostgreSQL."""
     os.makedirs("data", exist_ok=True)
