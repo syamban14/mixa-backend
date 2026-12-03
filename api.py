@@ -12,8 +12,14 @@ from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
 from typing import Optional
 from pydantic import BaseModel
-from database import init_db, BotState, TradeHistory, AppConfig, User, Notification, OfficeDecisionLog
+from database import init_db, BotState, TradeHistory, AppConfig, User, Notification, OfficeDecisionLog, AgentMemory, AgentCycleState
 from mixa_ai import MixaAI, load_user_ai_config
+from agent_brain import (
+    build_db_learning_context,
+    load_user_autonomy_config,
+    check_hard_safety_rails,
+    coin_specialist_id,
+)
 
 app = FastAPI(title="Indodax AutoTrade API (SaaS Edition)")
 
@@ -262,6 +268,9 @@ class ConfigUpdate(BaseModel):
     ai_provider: Optional[str] = None
     ai_base_url: Optional[str] = None
     ai_api_key: Optional[str] = None
+    ai_autonomous_enabled: Optional[bool] = None
+    daily_max_loss_pct: Optional[float] = None
+    ai_min_confidence: Optional[int] = None
     initial_balance: Optional[float] = None
     telegram_token: Optional[str] = None
     telegram_chat_id: Optional[str] = None
@@ -281,6 +290,9 @@ def get_config(user_id: str = Depends(verify_token)):
             "ai_provider": "google",
             "ai_base_url": "",
             "ai_api_key": "",
+            "ai_autonomous_enabled": True,
+            "daily_max_loss_pct": 3.0,
+            "ai_min_confidence": 60,
             "has_server_default_ai_key": bool(os.getenv("GEMINI_API_KEY", "")),
             "initial_balance": 0.0,
             "telegram_token": "",
@@ -295,6 +307,9 @@ def get_config(user_id: str = Depends(verify_token)):
             elif c.key == "AI_PROVIDER": result["ai_provider"] = "openai_compatible" if (c.value or "").strip().lower() == "openai_compatible" else "google"
             elif c.key == "AI_BASE_URL": result["ai_base_url"] = c.value or ""
             elif c.key == "AI_API_KEY": result["ai_api_key"] = c.value or ""
+            elif c.key == "AI_AUTONOMOUS_ENABLED": result["ai_autonomous_enabled"] = (c.value or "True").strip().lower() in ("true", "1", "yes", "t")
+            elif c.key == "DAILY_MAX_LOSS_PCT": result["daily_max_loss_pct"] = float(c.value) if c.value else 3.0
+            elif c.key == "AI_MIN_CONFIDENCE": result["ai_min_confidence"] = int(float(c.value)) if c.value else 60
             elif c.key == "INITIAL_BALANCE": result["initial_balance"] = float(c.value) if c.value else 0.0
             elif c.key == "TELEGRAM_BOT_TOKEN" and user_id == "admin@mixa.ai": result["telegram_token"] = c.value
             elif c.key == "TELEGRAM_CHAT_ID": result["telegram_chat_id"] = c.value
@@ -320,6 +335,14 @@ def update_config(data: ConfigUpdate, user_id: str = Depends(verify_token)):
         if norm_base_url and not (norm_base_url.startswith("http://") or norm_base_url.startswith("https://")):
             raise HTTPException(status_code=400, detail="Custom Endpoint URL harus diawali http:// atau https://")
 
+    norm_daily_loss = None
+    if data.daily_max_loss_pct is not None:
+        norm_daily_loss = round(max(0.5, min(25.0, float(data.daily_max_loss_pct))), 2)
+
+    norm_min_conf = None
+    if data.ai_min_confidence is not None:
+        norm_min_conf = max(30, min(95, int(data.ai_min_confidence)))
+
     db = Session()
     try:
         def update_or_create(key, value):
@@ -335,6 +358,12 @@ def update_config(data: ConfigUpdate, user_id: str = Depends(verify_token)):
         update_or_create("AI_PROVIDER", norm_provider)
         update_or_create("AI_BASE_URL", norm_base_url)
         update_or_create("AI_API_KEY", data.ai_api_key.strip() if data.ai_api_key is not None else None)
+        if data.ai_autonomous_enabled is not None:
+            update_or_create("AI_AUTONOMOUS_ENABLED", str(data.ai_autonomous_enabled))
+        if norm_daily_loss is not None:
+            update_or_create("DAILY_MAX_LOSS_PCT", str(norm_daily_loss))
+        if norm_min_conf is not None:
+            update_or_create("AI_MIN_CONFIDENCE", str(norm_min_conf))
         update_or_create("INITIAL_BALANCE", data.initial_balance)
         if user_id == "admin@mixa.ai":
             update_or_create("TELEGRAM_BOT_TOKEN", data.telegram_token)
@@ -904,11 +933,22 @@ def _build_office_snapshot(db, user_id: str) -> dict:
     states = db.query(BotState).filter_by(user_id=user_id).all()
     active_states = [s for s in states if s.is_active == 1]
 
-    init_conf = db.query(AppConfig).filter_by(user_id=user_id, key="initial_balance").first()
+    init_conf = (
+        db.query(AppConfig).filter_by(user_id=user_id, key="INITIAL_BALANCE").first()
+        or db.query(AppConfig).filter_by(user_id=user_id, key="initial_balance").first()
+    )
     initial_balance = float(init_conf.value) if init_conf and init_conf.value else 0.0
 
-    screener_conf = db.query(AppConfig).filter_by(user_id=user_id, key="auto_screener_enabled").first()
-    auto_screener = bool(screener_conf and screener_conf.value == "1")
+    screener_conf = (
+        db.query(AppConfig).filter_by(user_id=user_id, key="AUTO_SCREENER_ENABLED").first()
+        or db.query(AppConfig).filter_by(user_id=user_id, key="auto_screener_enabled").first()
+    )
+    auto_screener = bool(
+        screener_conf and (screener_conf.value or "").strip().lower() in ("true", "1", "yes", "t")
+    )
+
+    max_c_conf = db.query(AppConfig).filter_by(user_id=user_id, key="MAX_ACTIVE_COINS").first()
+    max_open_coins = int(max_c_conf.value) if max_c_conf and max_c_conf.value else 5
 
     idr_balance = 0.0
     crypto_value = 0.0
@@ -1056,63 +1096,173 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         .all()
     )
 
+    cycle_rows = db.query(AgentCycleState).filter_by(user_id=user_id).all()
+    cycle_map = {r.agent_id: r for r in cycle_rows}
+
+    autonomy_cfg = load_user_autonomy_config(db, user_id)
+    portfolio_ctx = build_db_learning_context(db, user_id, "PORTFOLIO")
+    safety = check_hard_safety_rails(
+        db,
+        user_id,
+        "PORTFOLIO",
+        autonomy_cfg,
+        max_open_positions=max_open_coins,
+        learning_ctx=portfolio_ctx,
+    )
+    total_lessons_learned = db.query(AgentMemory).filter_by(user_id=user_id).count()
+    memory_rows = (
+        db.query(AgentMemory)
+        .filter_by(user_id=user_id)
+        .order_by(AgentMemory.timestamp.desc())
+        .limit(10)
+        .all()
+    )
+
+    # Kumpulkan statistik per koin & pelajaran terakhir per koin tanpa query berulang
+    all_closed_sells = (
+        db.query(TradeHistory)
+        .filter(
+            TradeHistory.user_id == user_id,
+            TradeHistory.action == "SELL",
+            TradeHistory.pnl_pct.isnot(None),
+        )
+        .all()
+    )
+    coin_trade_stats = {}
+    for tr in all_closed_sells:
+        sym = tr.symbol or ""
+        if sym not in coin_trade_stats:
+            coin_trade_stats[sym] = {"count": 0, "wins": 0}
+        coin_trade_stats[sym]["count"] += 1
+        if float(tr.pnl_pct or 0.0) > 0:
+            coin_trade_stats[sym]["wins"] += 1
+
+    latest_lesson_by_coin = {}
+    all_recent_mems = (
+        db.query(AgentMemory)
+        .filter_by(user_id=user_id)
+        .order_by(AgentMemory.timestamp.desc())
+        .limit(50)
+        .all()
+    )
+    for m in all_recent_mems:
+        if m.symbol and m.symbol not in latest_lesson_by_coin:
+            latest_lesson_by_coin[m.symbol] = f"[{m.outcome}] {m.lesson}"
+
+    coin_specialists = []
+    for idx, state in enumerate(active_states):
+        spec_id = coin_specialist_id(state.symbol)
+        base_coin = state.symbol.split("/")[0]
+        cs_price = float(state.current_price or 0.0)
+        cs_entry = float(state.entry_price or 0.0)
+        cs_pnl = ((cs_price - cs_entry) / cs_entry * 100.0) if (cs_entry > 0 and cs_price > 0) else 0.0
+        st_agg = coin_trade_stats.get(state.symbol, {"count": 0, "wins": 0})
+        cs_win_rate = round((st_agg["wins"] / st_agg["count"]) * 100.0, 1) if st_agg["count"] > 0 else 0.0
+
+        cyc = cycle_map.get(spec_id)
+        coin_specialists.append({
+            "id": spec_id,
+            "symbol": state.symbol,
+            "base_coin": base_coin,
+            "name": f"Trader {base_coin}",
+            "role": f"Coin Execution Specialist ({state.symbol})",
+            "slot_index": idx,
+            "state": cyc.state if cyc else ("executing" if (state.signal in ("BUY", "SELL")) else "monitoring"),
+            "action": cyc.action if cyc else (state.signal or "HOLD"),
+            "confidence": int(cyc.confidence or 0) if cyc else 65,
+            "position_size_mult": float(cyc.position_size_mult or 1.0) if cyc else 1.0,
+            "headline": cyc.headline if (cyc and cyc.headline) else (
+                f"{state.symbol} Rp {cs_price:,.0f} | Strategi {state.strategy or 'MA Crossover'} | Sinyal {state.signal or 'HOLD'}"
+            ),
+            "price": cs_price,
+            "pnl_pct": round(cs_pnl, 2),
+            "strategy": state.strategy or "MA Crossover",
+            "win_rate": cs_win_rate,
+            "trade_count": st_agg["count"],
+            "latest_lesson": latest_lesson_by_coin.get(state.symbol, ""),
+            "ai_powered": cyc is not None,
+            "updated_at": cyc.updated_at.isoformat() if (cyc and cyc.updated_at) else None,
+        })
+
+    def merge_agent(default_agent: dict) -> dict:
+        cyc = cycle_map.get(default_agent["id"])
+        merged = dict(default_agent)
+        if cyc:
+            merged["state"] = cyc.state or default_agent["state"]
+            if cyc.headline:
+                merged["headline"] = cyc.headline
+            if cyc.symbol and cyc.symbol != "PORTFOLIO":
+                merged["coin_symbol"] = cyc.symbol
+            merged["action"] = cyc.action or "HOLD"
+            merged["confidence"] = int(cyc.confidence or 0)
+            merged["position_size_mult"] = float(cyc.position_size_mult or 1.0)
+            merged["ai_powered"] = True
+            merged["updated_at"] = cyc.updated_at.isoformat() if cyc.updated_at else None
+        else:
+            merged["action"] = "HOLD"
+            merged["confidence"] = 0
+            merged["position_size_mult"] = 1.0
+            merged["ai_powered"] = False
+            merged["updated_at"] = None
+        return merged
+
     agents = [
-        {
+        merge_agent({
             "id": "fund_manager",
             "name": "Fund Manager",
-            "role": "Owner / Decision Lead",
+            "role": "AI Fund Manager & Capital Allocator",
             "state": "briefing" if len(recommendations) > 0 else "monitoring",
             "coin_symbol": latest_coin,
-            "headline": f"Total Aset Rp {total_asset:,.0f} ({global_pnl_pct:+.2f}%) | {len(recommendations)} usulan tim",
-        },
-        {
+            "headline": f"Total Aset Rp {total_asset:,.0f} ({global_pnl_pct:+.2f}%) | Daily PnL {safety['daily_realized_pnl_pct']:+.2f}% | {total_lessons_learned} memori DB",
+        }),
+        merge_agent({
             "id": "mixa_strategist",
             "name": "MIXA Strategist",
-            "role": "Chief Market Strategist",
+            "role": "Chief Market Strategist (Multi-AI)",
             "state": "executing" if (buy_signals or sell_signals) else "monitoring",
             "coin_symbol": latest_coin,
             "headline": latest_insight,
-        },
-        {
+        }),
+        merge_agent({
             "id": "execution_trader",
             "name": "Execution Trader",
             "role": "Technical & Indodax Desk",
             "state": "executing" if (buy_signals or sell_signals) else "monitoring",
             "coin_symbol": buy_signals[0] if buy_signals else (sell_signals[0] if sell_signals else latest_coin),
-            "headline": f"{len(active_states)} koin aktif | Sinyal BUY: {len(buy_signals)}, SELL: {len(sell_signals)}",
-        },
-        {
+            "headline": f"{len(active_states)} koin aktif ({len(coin_specialists)} spesialis) | BUY: {len(buy_signals)}, SELL: {len(sell_signals)}",
+        }),
+        merge_agent({
             "id": "risk_officer",
             "name": "Risk Officer",
             "role": "Whale Radar & Drawdown Guard",
-            "state": "alert" if (cooldown_count > 0 or global_pnl_pct <= -1.5) else "monitoring",
+            "state": "alert" if (safety["circuit_breaker_triggered"] or cooldown_count > 0 or global_pnl_pct <= -1.5) else "monitoring",
             "coin_symbol": latest_coin,
-            "headline": f"Cooldown: {cooldown_count} koin | Whale Radar aktif: {sum(1 for s in active_states if s.use_whale_radar)}/{len(active_states)}",
-        },
-        {
+            "headline": f"Cooldown: {cooldown_count} koin | Batas Rugi Harian -{autonomy_cfg['daily_max_loss_pct']:.1f}% | Whale Radar: {sum(1 for s in active_states if s.use_whale_radar)}/{len(active_states)}",
+        }),
+        merge_agent({
             "id": "news_scout",
             "name": "News Scout",
-            "role": "RSS Sentiment & Auto-Screener",
+            "role": "AI News Sentiment & Auto-Screener",
             "state": "monitoring",
             "coin_symbol": latest_coin,
-            "headline": f"Auto-Screener: {'AKTIF' if auto_screener else 'MANUAL'} | Berita & sentimen terpantau",
-        },
-        {
+            "headline": f"Auto-Screener: {'AKTIF' if auto_screener else 'MANUAL'} | Menunggu analisis berita AI",
+        }),
+        merge_agent({
             "id": "quant_researcher",
             "name": "Quant Researcher",
-            "role": "Backtest & Autotune 4J",
+            "role": "AI Backtest & Autotune 4J",
             "state": "monitoring",
             "coin_symbol": latest_coin,
-            "headline": f"Autotune aktif pada {sum(1 for s in active_states if s.use_autotune)}/{len(active_states)} koin",
-        },
-        {
+            "headline": f"Autotune aktif pada {sum(1 for s in active_states if s.use_autotune)}/{len(active_states)} koin | WR Portofolio {portfolio_ctx['portfolio_win_rate']:.1f}%",
+        }),
+        merge_agent({
             "id": "ops_engineer",
             "name": "Ops Engineer",
             "role": "Indodax Bridge & Server Telemetry",
             "state": "alert" if (cpu_pct > 85 or ram_pct > 85) else "monitoring",
             "coin_symbol": "-",
             "headline": f"Server CPU {cpu_pct}% | RAM {ram_pct}% | Notifikasi terbaru: {len(notifs)}",
-        },
+        }),
     ]
 
     return {
@@ -1125,6 +1275,32 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         "cooldown_count": cooldown_count,
         "coins": coin_summaries,
         "agents": agents,
+        "coin_specialists": coin_specialists,
+        "recent_memories": [
+            {
+                "id": m.id,
+                "symbol": m.symbol,
+                "agent_role": m.agent_role,
+                "memory_type": m.memory_type,
+                "outcome": m.outcome,
+                "pnl_pct": m.pnl_pct,
+                "strategy": m.strategy,
+                "lesson": m.lesson,
+                "timestamp": m.timestamp.isoformat() if m.timestamp else None,
+            }
+            for m in memory_rows
+        ],
+        "safety_status": {
+            "ai_autonomous_enabled": autonomy_cfg["ai_autonomous_enabled"],
+            "daily_realized_pnl_pct": safety["daily_realized_pnl_pct"],
+            "daily_max_loss_pct": autonomy_cfg["daily_max_loss_pct"],
+            "ai_min_confidence": autonomy_cfg["ai_min_confidence"],
+            "circuit_breaker_triggered": safety["circuit_breaker_triggered"],
+            "open_positions_count": safety["open_positions_count"],
+            "max_open_positions": max_open_coins,
+            "total_lessons_learned": total_lessons_learned,
+            "portfolio_win_rate": portfolio_ctx["portfolio_win_rate"],
+        },
         "recommendations": recommendations[:5],
         "notifications": [
             {"id": n.id, "message": n.message, "type": n.type, "timestamp": n.timestamp.isoformat() if n.timestamp else None}
@@ -1154,6 +1330,34 @@ def get_office_briefing(user_id: str = Depends(verify_token)):
         db.close()
 
 
+@app.get("/api/office/memories")
+def get_office_memories(symbol: Optional[str] = Query(default=None), user_id: str = Depends(verify_token)):
+    db = Session()
+    try:
+        query = db.query(AgentMemory).filter_by(user_id=user_id)
+        if symbol:
+            query = query.filter_by(symbol=symbol)
+        rows = query.order_by(AgentMemory.timestamp.desc()).limit(30).all()
+        return {
+            "memories": [
+                {
+                    "id": m.id,
+                    "symbol": m.symbol,
+                    "agent_role": m.agent_role,
+                    "memory_type": m.memory_type,
+                    "outcome": m.outcome,
+                    "pnl_pct": m.pnl_pct,
+                    "strategy": m.strategy,
+                    "lesson": m.lesson,
+                    "timestamp": m.timestamp.isoformat() if m.timestamp else None,
+                }
+                for m in rows
+            ]
+        }
+    finally:
+        db.close()
+
+
 class OfficeAskRequest(BaseModel):
     role: str = "Chief Market Strategist"
     question: str
@@ -1166,6 +1370,7 @@ def ask_office_agent(req: OfficeAskRequest, user_id: str = Depends(verify_token)
     try:
         snapshot = _build_office_snapshot(db, user_id)
         ai_cfg = load_user_ai_config(db, user_id)
+        learning_ctx = build_db_learning_context(db, user_id, req.symbol or "PORTFOLIO")
 
         lines = [
             f"Mood Kantor: {snapshot['mood'].upper()}",
@@ -1174,6 +1379,7 @@ def ask_office_agent(req: OfficeAskRequest, user_id: str = Depends(verify_token)
                 f"{c['symbol']} Rp {c['price']:,.0f} [{c['signal']}, PnL {c['pnl_pct']:+.2f}%]"
                 for c in snapshot["coins"][:6]
             ),
+            learning_ctx["prompt_block"],
         ]
         if req.symbol:
             lines.append(f"Fokus Koin Diminta: {req.symbol}")

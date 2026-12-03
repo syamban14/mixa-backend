@@ -3,6 +3,7 @@ import time
 import json
 import logging
 import random
+import threading
 import concurrent.futures
 from datetime import datetime
 from dotenv import load_dotenv
@@ -14,6 +15,15 @@ from news_scraper import NewsScraper
 from screener import fetch_trending_tickers, run_auto_screener_for_user
 from notifier import TelegramNotifier
 from mixa_ai import MixaAI, load_user_ai_config
+from agent_brain import (
+    load_user_autonomy_config,
+    check_hard_safety_rails,
+    evaluate_news_scout_ai,
+    evaluate_coin_committee_ai,
+    evaluate_quant_researcher_ai,
+    record_post_trade_reflection,
+    upsert_agent_state,
+)
 
 # Konfigurasi Catatan (Logging) agar tercetak di layar dan di file
 os.makedirs("logs", exist_ok=True)
@@ -37,6 +47,11 @@ last_mixa_times = {}
 last_signals = {}
 last_sell_times = {}
 last_ai_eval_times = {}
+last_committee_times = {}
+last_news_ai_times = {}
+user_news_digests = {}
+last_rail_notif_times = {}
+news_ai_lock = threading.Lock()
 latest_news = []
 
 def get_memory_key(user_id, symbol):
@@ -80,8 +95,24 @@ def process_coin_for_user(user_id, symbol_indodax):
         coin_tp_pct = state.take_profit_pct
         coin_sl_pct = state.stop_loss_pct
         coin_buy_amount = state.buy_amount
+
+        user_ai_config = load_user_ai_config(db_session, user_id)
+        autonomy_cfg = load_user_autonomy_config(db_session, user_id)
+
+        # ==== NEWS SCOUT AI (Global per user tiap 30 menit) ====
+        if autonomy_cfg["ai_autonomous_enabled"]:
+            with news_ai_lock:
+                if time.time() - last_news_ai_times.get(user_id, 0.0) >= 1800:
+                    try:
+                        user_news_digests[user_id] = evaluate_news_scout_ai(
+                            mixa, db_session, user_id, latest_news, user_ai_config
+                        )
+                        last_news_ai_times[user_id] = time.time()
+                    except Exception as e:
+                        logging.warning(f"[{user_id}] Gagal update News Scout AI: {e}")
+        news_digest = user_news_digests.get(user_id)
         
-        # ==== PHASE 4: AUTOPILOT AI ====
+        # ==== PHASE 4: AUTOPILOT & QUANT RESEARCHER AI ====
         has_open_position = (state.entry_price or 0.0) > 0
         if getattr(state, 'use_autotune', 0) == 1:
             current_time = time.time()
@@ -115,17 +146,42 @@ def process_coin_for_user(user_id, symbol_indodax):
                         new_droi = getattr(state, 'use_dynamic_roi', 0)
                         new_wr = getattr(state, 'use_whale_radar', 0)
                         new_tb = getattr(state, 'use_trailing_buy', 0)
+                        proposed_regime = "SIDEWAYS"
                         note = ""
                         
                         if price < sma_200:
+                            proposed_regime = "BEAR"
                             new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "RSI Breakout", 0, 3.0, 3.0, 1, 0, 1, 0
                             note = "BEAR MARKET: Beralih ke RSI Breakout & Menyesuaikan semua Manajemen Risiko (Defensif)."
                         elif atr_pct < 1.0:
+                            proposed_regime = "SIDEWAYS"
                             new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "Bollinger Bands", 1, 2.5, 2.5, 0, 1, 0, 1
                             note = f"SIDEWAYS: Volatilitas ({atr_pct:.2f}%) rendah. Beralih ke Bollinger Bands (Scalping Net-Fee)."
                         elif price > sma_50:
+                            proposed_regime = "BULL"
                             new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "MA Crossover", 1, 10.0, 5.0, 1, 1, 1, 1
                             note = "BULL MARKET: Beralih ke MA Crossover & Menyesuaikan Manajemen Risiko (Agresif)."
+
+                        if note and autonomy_cfg["ai_autonomous_enabled"]:
+                            q_res = evaluate_quant_researcher_ai(
+                                mixa,
+                                db_session,
+                                user_id,
+                                symbol_indodax,
+                                atr_pct,
+                                price,
+                                float(sma_50),
+                                float(sma_200),
+                                proposed_regime,
+                                new_strategy,
+                                new_tp,
+                                new_sl,
+                                user_ai_config,
+                            )
+                            new_strategy = q_res["strategy"]
+                            new_tp = q_res["tp_pct"]
+                            new_sl = q_res["sl_pct"]
+                            note = f"{proposed_regime} (Quant AI): {q_res['note']}"
                         
                         if note and (new_strategy != state.strategy or new_tp != state.take_profit_pct):
                             state.strategy = new_strategy
@@ -154,7 +210,7 @@ def process_coin_for_user(user_id, symbol_indodax):
             return
 
         df['RSI_14'] = compute_rsi(df['close'], period=14)
-        user_ai_config = load_user_ai_config(db_session, user_id)
+        rsi_val = float(df.iloc[-2]['RSI_14']) if len(df) >= 2 else float(df.iloc[-1]['RSI_14'])
             
         current_price_idr = float(df.iloc[-1]['close'])
         
@@ -199,11 +255,13 @@ def process_coin_for_user(user_id, symbol_indodax):
                 pass
                 
         # ==== PHASE 3: WHALE RADAR (ORDERBOOK) ====
+        whale_ratio = 0.0
         if signal == "BUY" and getattr(state, 'use_whale_radar', 0) == 1:
             try:
                 imbalance = indodax_executor.get_orderbook_imbalance(symbol_indodax, depth_pct=2.0)
-                if imbalance['ratio'] >= 3.0:
-                    logging.warning(f"[{user_id}] [{symbol_indodax}] WHALE RADAR ALERT! Tembok Jual {imbalance['ratio']:.1f}x. BUY ditahan.")
+                whale_ratio = float(imbalance.get('ratio', 0.0) or 0.0)
+                if whale_ratio >= 3.0:
+                    logging.warning(f"[{user_id}] [{symbol_indodax}] WHALE RADAR ALERT! Tembok Jual {whale_ratio:.1f}x. BUY ditahan.")
                     signal = "HOLD"
             except Exception:
                 pass
@@ -234,6 +292,7 @@ def process_coin_for_user(user_id, symbol_indodax):
             if asset_bal_sync > 0: state.total_idr_invested = asset_bal_sync * state.entry_price
                 
         entry_price = state.entry_price or 0.0
+        is_hard_risk_exit = False
         if entry_price > 0:
             highest_price = state.highest_price_since_buy or 0.0
             if current_price_idr > highest_price:
@@ -252,7 +311,9 @@ def process_coin_for_user(user_id, symbol_indodax):
                         if minutes_held >= int(min_str):
                             dynamic_target_pct = float(roi_rules[min_str])
                             break
-                    if pnl_pct >= dynamic_target_pct: signal = "SELL"
+                    if pnl_pct >= dynamic_target_pct:
+                        signal = "SELL"
+                        is_hard_risk_exit = True
                 except:
                     pass
             
@@ -293,11 +354,16 @@ def process_coin_for_user(user_id, symbol_indodax):
                     if peak_pnl_pct >= TRAILING_ACTIVATION_PCT:
                         if ((highest_price - current_price_idr) / highest_price) * 100 >= (state.trailing_stop_pct or 2.0):
                             signal = "SELL"
+                            is_hard_risk_exit = True
             
             # Fixed TP/SL
             if signal != "SELL":
-                if pnl_pct <= -coin_sl_pct: signal = "SELL"
-                elif not getattr(state, 'use_dynamic_roi', 0) and pnl_pct >= coin_tp_pct: signal = "SELL"
+                if pnl_pct <= -coin_sl_pct:
+                    signal = "SELL"
+                    is_hard_risk_exit = True
+                elif not getattr(state, 'use_dynamic_roi', 0) and pnl_pct >= coin_tp_pct:
+                    signal = "SELL"
+                    is_hard_risk_exit = True
         
         # Cooldown Logic (RAM + Database agar tahan restart container)
         if signal == "BUY":
@@ -320,6 +386,84 @@ def process_coin_for_user(user_id, symbol_indodax):
                 logging.info(f"[{user_id}] [{symbol_indodax}] Sinyal BUY ditahan (masa cooldown aktif).")
                 signal = "HOLD"
 
+        # ==== MULTI-AGENT AI COMMITTEE & FUND MANAGER GATEKEEPER ====
+        effective_buy_amount = coin_buy_amount
+        if autonomy_cfg["ai_autonomous_enabled"]:
+            committee_due = (time.time() - last_committee_times.get(mem_key, 0.0)) >= 1800
+            should_consult_committee = (
+                signal == "BUY"
+                or (signal == "SELL" and not is_hard_risk_exit)
+                or committee_due
+            )
+            if should_consult_committee:
+                committee = evaluate_coin_committee_ai(
+                    mixa,
+                    db_session,
+                    user_id,
+                    symbol_indodax,
+                    df,
+                    state,
+                    signal,
+                    current_price_idr,
+                    rsi_val,
+                    whale_ratio,
+                    news_digest,
+                    user_ai_config,
+                    autonomy_cfg,
+                )
+                last_committee_times[mem_key] = time.time()
+                if committee.get("used_ai"):
+                    state.mixa_insight = committee["strategist_headline"]
+                    if not is_hard_risk_exit:
+                        if signal == "BUY":
+                            if committee["fund_manager_decision"] == "VETO" or committee["final_signal"] != "BUY":
+                                logging.warning(
+                                    f"[{user_id}] [{symbol_indodax}] AI FUND MANAGER VETO BUY: {committee['fund_manager_headline']}"
+                                )
+                                signal = "HOLD"
+                            else:
+                                mult = float(committee.get("position_size_mult", 1.0) or 1.0)
+                                effective_buy_amount = max(10000.0, round(coin_buy_amount * max(0.5, min(1.25, mult)), 0))
+                        elif signal == "SELL" and committee["fund_manager_decision"] == "VETO" and committee["final_signal"] == "HOLD":
+                            logging.info(
+                                f"[{user_id}] [{symbol_indodax}] AI FUND MANAGER tahan SELL diskresioner: {committee['fund_manager_headline']}"
+                            )
+                            signal = "HOLD"
+
+        # ==== HARD SAFETY RAILS (NON-OVERRIDABLE) ====
+        if signal == "BUY":
+            max_c_conf = db_session.query(AppConfig).filter_by(user_id=user_id, key="MAX_ACTIVE_COINS").first()
+            max_open_pos = int(max_c_conf.value) if max_c_conf and max_c_conf.value else 5
+            rails = check_hard_safety_rails(
+                db_session, user_id, symbol_indodax, autonomy_cfg, max_open_positions=max_open_pos
+            )
+            if not rails["allow_buy"]:
+                signal = "HOLD"
+                logging.warning(f"[{user_id}] [{symbol_indodax}] HARD SAFETY RAIL BLOCK BUY: {rails['reason']}")
+                upsert_agent_state(
+                    db_session,
+                    user_id=user_id,
+                    agent_id="risk_officer",
+                    symbol=symbol_indodax,
+                    role="Risk Officer AI",
+                    state="alert",
+                    action="VETO",
+                    confidence=100,
+                    position_size_mult=1.0,
+                    headline=rails["reason"],
+                    commit=False,
+                )
+                if time.time() - last_rail_notif_times.get(mem_key, 0.0) >= 1800:
+                    db_session.add(
+                        Notification(
+                            user_id=user_id,
+                            message=f"[{symbol_indodax}] PROTEKSI RISIKO: {rails['reason']}",
+                            type="warning",
+                        )
+                    )
+                    last_rail_notif_times[mem_key] = time.time()
+                db_session.commit()
+
         logging.info(f"[{user_id}] [{symbol_indodax}] Harga: Rp {current_price_idr:,.0f} | Sinyal: {signal}")
         
         # Eksekusi Beli / Jual
@@ -333,18 +477,18 @@ def process_coin_for_user(user_id, symbol_indodax):
                 db_session.commit()
 
         if signal == "BUY" and last_signals[mem_key] != "BUY":
-            if idr_bal >= coin_buy_amount or DRY_RUN:
+            if idr_bal >= effective_buy_amount or DRY_RUN:
                 indodax_executor.cancel_all_open_orders(symbol_indodax)
                 time.sleep(1)
-                if indodax_executor.place_buy_order(symbol_indodax, coin_buy_amount):
-                    notifier.send_message(user_id, f"[{user_id}] 🟢 **SINYAL BELI!**\nTarget: {symbol_indodax}\nNominal: Rp {coin_buy_amount:,.0f}")
+                if indodax_executor.place_buy_order(symbol_indodax, effective_buy_amount):
+                    notifier.send_message(user_id, f"[{user_id}] 🟢 **SINYAL BELI!**\nTarget: {symbol_indodax}\nNominal: Rp {effective_buy_amount:,.0f}")
                     last_signals[mem_key] = "BUY"
                     state.entry_price = current_price_idr
                     state.highest_price_since_buy = current_price_idr
                     state.last_buy_time = time.time()
-                    state.total_idr_invested = coin_buy_amount
+                    state.total_idr_invested = effective_buy_amount
                     state.dca_completed_orders = 0
-                    db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="BUY", price=current_price_idr, nominal=f"Rp {coin_buy_amount:,.0f}"))
+                    db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="BUY", price=current_price_idr, nominal=f"Rp {effective_buy_amount:,.0f}"))
             else:
                 last_signals[mem_key] = "BUY" # Bungkam agar tidak spam API
                 
@@ -356,18 +500,41 @@ def process_coin_for_user(user_id, symbol_indodax):
                 amount_to_sell = 0.001 if DRY_RUN else asset_bal 
                 
                 if indodax_executor.place_sell_order(symbol_indodax, amount_to_sell):
-                    realized_pnl = ((current_price_idr - (state.entry_price or 0.0)) / (state.entry_price or 1.0)) * 100 if (state.entry_price or 0.0) > 0 else 0
+                    entry_before_reset = float(state.entry_price or 0.0)
+                    strategy_before_sell = state.strategy or "MA Crossover"
+                    buy_ts_before_reset = float(state.last_buy_time or 0.0)
+                    hold_minutes = max(0.0, (time.time() - buy_ts_before_reset) / 60.0) if buy_ts_before_reset > 0 else 0.0
+
+                    realized_pnl = ((current_price_idr - entry_before_reset) / (entry_before_reset or 1.0)) * 100 if entry_before_reset > 0 else 0
                     notifier.send_message(user_id, f"[{user_id}] 🔴 **SINYAL JUAL!**\nTarget: {symbol_indodax}\nHasil PnL: {realized_pnl:.2f}%")
                     last_signals[mem_key] = "SELL"
                     state.entry_price, state.highest_price_since_buy, state.last_buy_time, state.total_idr_invested, state.dca_completed_orders = 0.0, 0.0, 0.0, 0.0, 0
                     last_sell_times[mem_key] = time.time()
                     db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="SELL", price=current_price_idr, nominal=f"{amount_to_sell} {koin_utama}", pnl_pct=realized_pnl))
+
+                    # Post-Trade Self-Learning ke AgentMemory DB
+                    try:
+                        record_post_trade_reflection(
+                            mixa,
+                            db_session,
+                            user_id,
+                            symbol_indodax,
+                            strategy_before_sell,
+                            entry_before_reset,
+                            current_price_idr,
+                            realized_pnl,
+                            rsi_val,
+                            hold_minutes,
+                            news_digest,
+                            user_ai_config,
+                        )
+                    except Exception as learn_err:
+                        logging.warning(f"[{user_id}] [{symbol_indodax}] Gagal mencatat refleksi AI: {learn_err}")
             else:
                 last_signals[mem_key] = "SELL" # Bungkam spam
 
-        # Mixa AI Analysis
+        # Mixa AI Analysis (fallback jika Komite belum mengisi di siklus ini)
         current_time = time.time()
-        rsi_val = float(df.iloc[-2]['RSI_14']) if len(df) >= 2 else float(df.iloc[-1]['RSI_14'])
         
         if current_time - last_mixa_times[mem_key] >= 900:
             state.mixa_insight = mixa.get_market_insight(
@@ -503,6 +670,40 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(max_workers=20) as executor:
                 futures = [executor.submit(process_coin_for_user, user_id, symbol) for user_id, symbol in tasks]
                 concurrent.futures.wait(futures)
+
+            # Update Ops Engineer Telemetry per user aktif
+            try:
+                try:
+                    import psutil
+                    cpu_pct = round(psutil.cpu_percent(interval=None), 1)
+                    ram_pct = round(psutil.virtual_memory().percent, 1)
+                except Exception:
+                    cpu_pct, ram_pct = 0.0, 0.0
+
+                ops_db = Session()
+                try:
+                    user_counts = {}
+                    for uid, _sym in tasks:
+                        user_counts[uid] = user_counts.get(uid, 0) + 1
+                    for uid, cnt in user_counts.items():
+                        upsert_agent_state(
+                            ops_db,
+                            user_id=uid,
+                            agent_id="ops_engineer",
+                            symbol="PORTFOLIO",
+                            role="Ops Engineer",
+                            state="alert" if (cpu_pct > 85 or ram_pct > 85) else "monitoring",
+                            action="HEALTHY" if (cpu_pct <= 85 and ram_pct <= 85) else "HIGH_LOAD",
+                            confidence=100,
+                            position_size_mult=1.0,
+                            headline=f"Bot Loop Aktif ({cnt} koin) | CPU {cpu_pct}% | RAM {ram_pct}%",
+                            commit=False,
+                        )
+                    ops_db.commit()
+                finally:
+                    ops_db.close()
+            except Exception as ops_err:
+                logging.debug(f"Skip ops telemetry update: {ops_err}")
                 
             logging.info("Satu putaran paralel selesai. Menunggu 60 detik...\n")
             time.sleep(60)

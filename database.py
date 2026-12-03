@@ -100,6 +100,36 @@ class OfficeDecisionLog(Base):
     status = Column(String, default='approved') # approved | dismissed
     timestamp = Column(DateTime, default=get_wib_time)
 
+# Tabel Memori & Pembelajaran AI dari Riwayat Transaksi (Additive, aman untuk DB produksi)
+class AgentMemory(Base):
+    __tablename__ = 'agent_memories'
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String, index=True, default='admin@mixa.ai')
+    symbol = Column(String, index=True, default='PORTFOLIO')
+    agent_role = Column(String, default='fund_manager')
+    memory_type = Column(String, default='trade_reflection') # trade_reflection | decision_outcome | quant_review | news_digest
+    outcome = Column(String, default='NEUTRAL') # WIN | LOSS | VETO | APPROVED | NEUTRAL
+    pnl_pct = Column(Float, nullable=True)
+    strategy = Column(String, nullable=True)
+    lesson = Column(String, nullable=False)
+    context_json = Column(String, nullable=True)
+    timestamp = Column(DateTime, default=get_wib_time)
+
+# Tabel Status Live Agen AI & Spesialis Per-Koin per Siklus (Additive, aman untuk DB produksi)
+class AgentCycleState(Base):
+    __tablename__ = 'agent_cycle_state'
+    user_id = Column(String, primary_key=True, default='admin@mixa.ai')
+    agent_id = Column(String, primary_key=True)
+    symbol = Column(String, default='PORTFOLIO')
+    role = Column(String, default='')
+    state = Column(String, default='monitoring') # monitoring | analyzing | executing | briefing | alert
+    action = Column(String, default='HOLD')
+    confidence = Column(Integer, default=0)
+    position_size_mult = Column(Float, default=1.0)
+    headline = Column(String, default='')
+    details_json = Column(String, nullable=True)
+    updated_at = Column(DateTime, default=get_wib_time, onupdate=get_wib_time)
+
 def init_db(db_url="sqlite:///data/trading.db"):
     """Inisialisasi koneksi Database. Bisa baca dari .env jika kelak pindah ke PostgreSQL."""
     os.makedirs("data", exist_ok=True)
