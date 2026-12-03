@@ -14,13 +14,21 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+      short_sha: ${{ steps.vars.outputs.short_sha }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+
+      - name: Prepare image tags
+        id: vars
+        run: |
+          echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v2
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -28,41 +36,98 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v4
+        uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
       - name: Build and push Backend Image
-        uses: docker/build-push-action@v4
+        id: build
+        uses: docker/build-push-action@v5
         with:
           context: .
           file: ./Dockerfile.backend
           push: true
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ steps.vars.outputs.short_sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
           labels: ${{ steps.meta.outputs.labels }}
 
   deploy:
     needs: build-and-push
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     steps:
       - name: Deploy to VPS
         uses: appleboy/ssh-action@master
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image_digest }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USERNAME }}
           key: ${{ secrets.VPS_SSH_KEY }}
+          envs: GHCR_USER,GHCR_TOKEN,IMAGE_REF,GITHUB_REPOSITORY,GITHUB_SHA
           script: |
-            # Pull image terbaru
-            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-            
-            # Pindah ke direktori project di server
+            set -eu
+            (setopt pipefail 2>/dev/null || set -o pipefail 2>/dev/null || true)
+
+            [ -n "$IMAGE_REF" ] || { echo "ERROR: IMAGE_REF kosong"; exit 1; }
+            [ -n "$GHCR_TOKEN" ] || { echo "ERROR: GHCR_TOKEN kosong"; exit 1; }
+
+            echo "=== 1. Login GHCR & Pull Digest: $IMAGE_REF ==="
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            docker pull "$IMAGE_REF"
+            EXPECTED_IMAGE_ID=$(docker image inspect --format='{{.Id}}' "$IMAGE_REF")
+            echo "EXPECTED_IMAGE_ID=$EXPECTED_IMAGE_ID"
+
             cd /home/syamban/mixa_trading
-            
-            # Unduh docker-compose.yml terbaru langsung dari GitHub (tanpa perlu Git)
-            wget -qO docker-compose.yml https://raw.githubusercontent.com/syamban14/mixa-backend/master/docker-compose.yml
-            
-            # Nyalakan dan perbarui semua container (termasuk mixa-db/Postgres)
-            docker-compose up -d --force-recreate
-            
-            # Hapus image lama
-            docker image prune -f
+
+            echo "=== 2. Sinkronisasi docker-compose.yml (commit $GITHUB_SHA) ==="
+            if command -v curl >/dev/null 2>&1; then
+              curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/docker-compose.yml" -o docker-compose.yml.tmp
+            else
+              wget -q -O docker-compose.yml.tmp "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/docker-compose.yml"
+            fi
+            docker compose -f docker-compose.yml.tmp config >/dev/null
+            mv docker-compose.yml.tmp docker-compose.yml
+
+            echo "=== 3. Catat status mixa-db sebelum deploy ==="
+            DB_STARTED_BEFORE=$(docker inspect --format='{{.State.StartedAt}}' mixa-db 2>/dev/null || echo "none")
+            echo "mixa-db started_at before: $DB_STARTED_BEFORE"
+
+            echo "=== 4. Update ONLY mixa-backend (--no-deps) ==="
+            BE_IMAGE="$IMAGE_REF" docker compose up -d --no-deps --force-recreate mixa-backend
+
+            docker image prune -f >/dev/null 2>&1 || true
+            docker logout ghcr.io >/dev/null 2>&1 || true
+
+            echo "=== 5. Verifikasi container, image ID, dan endpoint baru ==="
+            OK=0
+            i=1
+            while [ "$i" -le 12 ]; do
+              STATUS=$(docker inspect --format='{{.State.Status}}' mixa-backend 2>/dev/null || echo "missing")
+              if [ "$STATUS" = "running" ] && docker exec mixa-backend python -c "import urllib.request, json; r=urllib.request.urlopen('http://127.0.0.1:8000/'); assert r.status==200; spec=json.loads(urllib.request.urlopen('http://127.0.0.1:8000/openapi.json').read().decode()); assert '/api/office/briefing' in spec.get('paths', {}); print('BE_HEALTH_OK')"; then
+                OK=1
+                break
+              fi
+              echo "Menunggu mixa-backend siap ($i/12, status=$STATUS)..."
+              sleep 2
+              i=$((i + 1))
+            done
+            [ "$OK" -eq 1 ] || { echo "ERROR: Health check mixa-backend gagal"; docker logs --tail 50 mixa-backend || true; exit 1; }
+
+            RUNNING_IMAGE_ID=$(docker inspect --format='{{.Image}}' mixa-backend)
+            echo "RUNNING_IMAGE_ID=$RUNNING_IMAGE_ID"
+            if [ "$RUNNING_IMAGE_ID" != "$EXPECTED_IMAGE_ID" ]; then
+              echo "ERROR: Image container tidak cocok! expected=$EXPECTED_IMAGE_ID running=$RUNNING_IMAGE_ID"
+              exit 1
+            fi
+
+            DB_STARTED_AFTER=$(docker inspect --format='{{.State.StartedAt}}' mixa-db 2>/dev/null || echo "none")
+            echo "mixa-db status=$(docker inspect --format='{{.State.Status}}' mixa-db 2>/dev/null || echo none) started_before=$DB_STARTED_BEFORE started_after=$DB_STARTED_AFTER"
+            echo "DEPLOY_BE_VERIFIED_OK"
