@@ -8,12 +8,12 @@ from datetime import datetime
 from dotenv import load_dotenv
 
 from exchange_handler import IndodaxHandler
-from strategy import MovingAverageStrategy, RSIBreakoutStrategy, BollingerBandsStrategy, GridTradingStrategy
-from database import init_db, BotState, TradeHistory, AppConfig, Notification
+from strategy import MovingAverageStrategy, RSIBreakoutStrategy, BollingerBandsStrategy, GridTradingStrategy, compute_rsi
+from database import init_db, BotState, TradeHistory, AppConfig, Notification, get_wib_time
 from news_scraper import NewsScraper
 from screener import fetch_trending_tickers, run_auto_screener_for_user
 from notifier import TelegramNotifier
-from mixa_ai import MixaAI
+from mixa_ai import MixaAI, load_user_ai_config
 
 # Konfigurasi Catatan (Logging) agar tercetak di layar dan di file
 os.makedirs("logs", exist_ok=True)
@@ -27,6 +27,7 @@ mixa = None
 notifier = None
 scraper = None
 COOLDOWN_HOURS = 2.0
+TRAILING_ACTIVATION_PCT = 1.5
 DRY_RUN = True
 status_mode = "SIMULASI (DRY RUN)"
 
@@ -81,61 +82,69 @@ def process_coin_for_user(user_id, symbol_indodax):
         coin_buy_amount = state.buy_amount
         
         # ==== PHASE 4: AUTOPILOT AI ====
+        has_open_position = (state.entry_price or 0.0) > 0
         if getattr(state, 'use_autotune', 0) == 1:
             current_time = time.time()
             last_autotune = getattr(state, 'last_autotune_time', 0.0)
             if current_time - last_autotune > 4 * 3600:
-                logging.info(f"[{user_id}] [{symbol_indodax}] Memulai Evaluasi Autopilot (Tiap 4 Jam)...")
-                df_4h = indodax_executor.fetch_hidden_ohlcv(api_symbol, tf="240", limit=210)
-                if not df_4h.empty and len(df_4h) >= 200:
-                    df_4h['tr0'] = abs(df_4h['high'] - df_4h['low'])
-                    df_4h['tr1'] = abs(df_4h['high'] - df_4h['close'].shift())
-                    df_4h['tr2'] = abs(df_4h['low'] - df_4h['close'].shift())
-                    df_4h['tr'] = df_4h[['tr0', 'tr1', 'tr2']].max(axis=1)
-                    atr = df_4h['tr'].rolling(window=14).mean().iloc[-1]
-                    
-                    sma_50 = df_4h['close'].rolling(window=50).mean().iloc[-1]
-                    sma_200 = df_4h['close'].rolling(window=200).mean().iloc[-1]
-                    price = float(df_4h.iloc[-1]['close'])
-                    
-                    atr_pct = (atr / price) * 100
-                    
-                    new_strategy = state.strategy
-                    new_dca = getattr(state, 'use_dca', 0)
-                    new_tp = state.take_profit_pct
-                    new_sl = state.stop_loss_pct
-                    new_ts = getattr(state, 'use_trailing_stop', 0)
-                    new_droi = getattr(state, 'use_dynamic_roi', 0)
-                    new_wr = getattr(state, 'use_whale_radar', 0)
-                    new_tb = getattr(state, 'use_trailing_buy', 0)
-                    note = ""
-                    
-                    if price < sma_200:
-                        new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "RSI Breakout", 0, 3.0, 3.0, 1, 0, 1, 0
-                        note = "BEAR MARKET: Beralih ke RSI Breakout & Menyesuaikan semua Manajemen Risiko (Defensif)."
-                    elif atr_pct < 1.0:
-                        new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "Bollinger Bands", 1, 1.5, 1.5, 0, 1, 0, 1
-                        note = f"SIDEWAYS: Volatilitas ({atr_pct:.2f}%) rendah. Beralih ke Bollinger Bands (Scalping)."
-                    elif price > sma_50:
-                        new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "MA Crossover", 1, 10.0, 5.0, 1, 1, 1, 1
-                        note = "BULL MARKET: Beralih ke MA Crossover & Menyesuaikan Manajemen Risiko (Agresif)."
-                    
-                    if note and (new_strategy != state.strategy or new_tp != state.take_profit_pct):
-                        state.strategy = new_strategy
-                        state.use_dca = new_dca
-                        state.take_profit_pct = new_tp
-                        state.stop_loss_pct = new_sl
-                        state.use_trailing_stop = new_ts
-                        state.use_dynamic_roi = new_droi
-                        state.use_whale_radar = new_wr
-                        state.use_trailing_buy = new_tb
-                        
-                        notif = Notification(user_id=user_id, message=f"[{symbol_indodax}] AUTOPILOT: {note}", type="warning" if "BEAR" in note else "success" if "BULL" in note else "info")
-                        db_session.add(notif)
-                        logging.info(f"[{user_id}] [{symbol_indodax}] {note}")
-                        
-                    state.last_autotune_time = current_time
+                if has_open_position:
+                    logging.info(f"[{user_id}] [{symbol_indodax}] Autopilot ditunda: sedang ada posisi terbuka.")
+                    state.last_autotune_time = current_time - (3.5 * 3600)
                     db_session.commit()
+                else:
+                    logging.info(f"[{user_id}] [{symbol_indodax}] Memulai Evaluasi Autopilot (Tiap 4 Jam)...")
+                    df_4h = indodax_executor.fetch_hidden_ohlcv(api_symbol, tf="240", limit=210)
+                    if not df_4h.empty and len(df_4h) >= 200:
+                        df_4h['tr0'] = abs(df_4h['high'] - df_4h['low'])
+                        df_4h['tr1'] = abs(df_4h['high'] - df_4h['close'].shift())
+                        df_4h['tr2'] = abs(df_4h['low'] - df_4h['close'].shift())
+                        df_4h['tr'] = df_4h[['tr0', 'tr1', 'tr2']].max(axis=1)
+                        atr = df_4h['tr'].rolling(window=14).mean().iloc[-1]
+                        
+                        sma_50 = df_4h['close'].rolling(window=50).mean().iloc[-1]
+                        sma_200 = df_4h['close'].rolling(window=200).mean().iloc[-1]
+                        price = float(df_4h.iloc[-1]['close'])
+                        
+                        atr_pct = (atr / price) * 100
+                        
+                        new_strategy = state.strategy
+                        new_dca = getattr(state, 'use_dca', 0)
+                        new_tp = state.take_profit_pct
+                        new_sl = state.stop_loss_pct
+                        new_ts = getattr(state, 'use_trailing_stop', 0)
+                        new_droi = getattr(state, 'use_dynamic_roi', 0)
+                        new_wr = getattr(state, 'use_whale_radar', 0)
+                        new_tb = getattr(state, 'use_trailing_buy', 0)
+                        note = ""
+                        
+                        if price < sma_200:
+                            new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "RSI Breakout", 0, 3.0, 3.0, 1, 0, 1, 0
+                            note = "BEAR MARKET: Beralih ke RSI Breakout & Menyesuaikan semua Manajemen Risiko (Defensif)."
+                        elif atr_pct < 1.0:
+                            new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "Bollinger Bands", 1, 2.5, 2.5, 0, 1, 0, 1
+                            note = f"SIDEWAYS: Volatilitas ({atr_pct:.2f}%) rendah. Beralih ke Bollinger Bands (Scalping Net-Fee)."
+                        elif price > sma_50:
+                            new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "MA Crossover", 1, 10.0, 5.0, 1, 1, 1, 1
+                            note = "BULL MARKET: Beralih ke MA Crossover & Menyesuaikan Manajemen Risiko (Agresif)."
+                        
+                        if note and (new_strategy != state.strategy or new_tp != state.take_profit_pct):
+                            state.strategy = new_strategy
+                            state.use_dca = new_dca
+                            state.take_profit_pct = new_tp
+                            state.stop_loss_pct = new_sl
+                            state.use_trailing_stop = new_ts
+                            state.use_dynamic_roi = new_droi
+                            state.use_whale_radar = new_wr
+                            state.use_trailing_buy = new_tb
+                            coin_tp_pct = new_tp
+                            coin_sl_pct = new_sl
+                            
+                            notif = Notification(user_id=user_id, message=f"[{symbol_indodax}] AUTOPILOT: {note}", type="warning" if "BEAR" in note else "success" if "BULL" in note else "info")
+                            db_session.add(notif)
+                            logging.info(f"[{user_id}] [{symbol_indodax}] {note}")
+                            
+                        state.last_autotune_time = current_time
+                        db_session.commit()
         
         logging.info(f"[{user_id}] [{symbol_indodax}] Mengambil grafik dari API Indodax...")
         df = indodax_executor.fetch_hidden_ohlcv(api_symbol, tf="15", limit=200)
@@ -143,6 +152,9 @@ def process_coin_for_user(user_id, symbol_indodax):
         if df.empty:
             logging.warning(f"[{user_id}] [{symbol_indodax}] Gagal menarik grafik.")
             return
+
+        df['RSI_14'] = compute_rsi(df['close'], period=14)
+        user_ai_config = load_user_ai_config(db_session, user_id)
             
         current_price_idr = float(df.iloc[-1]['close'])
         
@@ -150,10 +162,14 @@ def process_coin_for_user(user_id, symbol_indodax):
         if state.strategy == "Gemini AI":
             current_time = time.time()
             if current_time - last_ai_eval_times[mem_key] >= 900: # Evaluasi tiap 15 menit
-                config_model = db_session.query(AppConfig).filter_by(user_id=user_id, key="GEMINI_MODEL").first()
-                model_name = config_model.value if config_model else "gemini-2.5-flash"
                 current_pos = (state.entry_price or 0.0) > 0
-                ai_result = mixa.get_ai_trading_signal(df, current_pos, model_name=model_name, news=latest_news)
+                ai_result = mixa.get_ai_trading_signal(
+                    df,
+                    current_pos,
+                    model_name=user_ai_config['model'],
+                    news=latest_news,
+                    ai_config=user_ai_config,
+                )
                 signal = ai_result.get('signal', 'HOLD')
                 state.mixa_insight = f"[{signal}] {ai_result.get('reason', '')}"
                 last_ai_eval_times[mem_key] = current_time
@@ -270,20 +286,39 @@ def process_coin_for_user(user_id, symbol_indodax):
                                 db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action=f"BUY (DCA {dca_count+1})", price=current_price_idr, nominal=f"Rp {dca_amount:,.0f}"))
                                 db_session.commit()
             
-            # Trailing Stop Loss
+            # Trailing Stop Loss (Hanya aktif setelah profit puncak melewati threshold aktivasi)
             if signal != "SELL" and getattr(state, 'use_trailing_stop', 0):
-                if highest_price > 0:
-                    if ((highest_price - current_price_idr) / highest_price) * 100 >= (state.trailing_stop_pct or 2.0):
-                        signal = "SELL"
+                if highest_price > 0 and entry_price > 0:
+                    peak_pnl_pct = ((highest_price - entry_price) / entry_price) * 100
+                    if peak_pnl_pct >= TRAILING_ACTIVATION_PCT:
+                        if ((highest_price - current_price_idr) / highest_price) * 100 >= (state.trailing_stop_pct or 2.0):
+                            signal = "SELL"
             
             # Fixed TP/SL
             if signal != "SELL":
                 if pnl_pct <= -coin_sl_pct: signal = "SELL"
                 elif not getattr(state, 'use_dynamic_roi', 0) and pnl_pct >= coin_tp_pct: signal = "SELL"
         
-        # Cooldown Logic
-        if signal == "BUY" and (time.time() - last_sell_times[mem_key]) < (COOLDOWN_HOURS * 3600):
-            signal = "HOLD"
+        # Cooldown Logic (RAM + Database agar tahan restart container)
+        if signal == "BUY":
+            cooldown_sec = COOLDOWN_HOURS * 3600
+            in_cooldown = (time.time() - last_sell_times[mem_key]) < cooldown_sec
+            if not in_cooldown:
+                last_sell_record = (
+                    db_session.query(TradeHistory)
+                    .filter_by(user_id=user_id, symbol=symbol_indodax, action="SELL")
+                    .order_by(TradeHistory.timestamp.desc())
+                    .first()
+                )
+                if last_sell_record and last_sell_record.timestamp:
+                    now_wib = get_wib_time().replace(tzinfo=None)
+                    last_ts = last_sell_record.timestamp.replace(tzinfo=None)
+                    db_elapsed = (now_wib - last_ts).total_seconds()
+                    if 0 <= db_elapsed < cooldown_sec:
+                        in_cooldown = True
+            if in_cooldown:
+                logging.info(f"[{user_id}] [{symbol_indodax}] Sinyal BUY ditahan (masa cooldown aktif).")
+                signal = "HOLD"
 
         logging.info(f"[{user_id}] [{symbol_indodax}] Harga: Rp {current_price_idr:,.0f} | Sinyal: {signal}")
         
@@ -332,12 +367,17 @@ def process_coin_for_user(user_id, symbol_indodax):
 
         # Mixa AI Analysis
         current_time = time.time()
-        rsi_val = float(df.iloc[-1]['RSI_14']) if 'RSI_14' in df.columns else 50.0
+        rsi_val = float(df.iloc[-2]['RSI_14']) if len(df) >= 2 else float(df.iloc[-1]['RSI_14'])
         
         if current_time - last_mixa_times[mem_key] >= 900:
-            config_model = db_session.query(AppConfig).filter_by(user_id=user_id, key="GEMINI_MODEL").first()
-            model_name = config_model.value if config_model else "gemini-2.5-flash"
-            state.mixa_insight = mixa.get_market_insight(current_price_idr, signal, rsi_val, model_name=model_name, news=latest_news)
+            state.mixa_insight = mixa.get_market_insight(
+                current_price_idr,
+                signal,
+                rsi_val,
+                model_name=user_ai_config['model'],
+                news=latest_news,
+                ai_config=user_ai_config,
+            )
             last_mixa_times[mem_key] = current_time
             
         if not getattr(state, 'mixa_insight', None):

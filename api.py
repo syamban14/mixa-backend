@@ -13,7 +13,7 @@ from google.auth.transport import requests as google_requests
 from typing import Optional
 from pydantic import BaseModel
 from database import init_db, BotState, TradeHistory, AppConfig, User, Notification, OfficeDecisionLog
-from mixa_ai import MixaAI
+from mixa_ai import MixaAI, load_user_ai_config
 
 app = FastAPI(title="Indodax AutoTrade API (SaaS Edition)")
 
@@ -259,6 +259,9 @@ def get_chart_data(symbol_path: str, user_id: str = Depends(verify_token)):
 
 class ConfigUpdate(BaseModel):
     gemini_model: Optional[str] = None
+    ai_provider: Optional[str] = None
+    ai_base_url: Optional[str] = None
+    ai_api_key: Optional[str] = None
     initial_balance: Optional[float] = None
     telegram_token: Optional[str] = None
     telegram_chat_id: Optional[str] = None
@@ -275,6 +278,10 @@ def get_config(user_id: str = Depends(verify_token)):
         result = {
             "is_admin": user_id == "admin@mixa.ai",
             "gemini_model": "gemini-2.5-flash",
+            "ai_provider": "google",
+            "ai_base_url": "",
+            "ai_api_key": "",
+            "has_server_default_ai_key": bool(os.getenv("GEMINI_API_KEY", "")),
             "initial_balance": 0.0,
             "telegram_token": "",
             "telegram_chat_id": "",
@@ -285,6 +292,9 @@ def get_config(user_id: str = Depends(verify_token)):
         }
         for c in configs:
             if c.key == "GEMINI_MODEL": result["gemini_model"] = c.value
+            elif c.key == "AI_PROVIDER": result["ai_provider"] = "openai_compatible" if (c.value or "").strip().lower() == "openai_compatible" else "google"
+            elif c.key == "AI_BASE_URL": result["ai_base_url"] = c.value or ""
+            elif c.key == "AI_API_KEY": result["ai_api_key"] = c.value or ""
             elif c.key == "INITIAL_BALANCE": result["initial_balance"] = float(c.value) if c.value else 0.0
             elif c.key == "TELEGRAM_BOT_TOKEN" and user_id == "admin@mixa.ai": result["telegram_token"] = c.value
             elif c.key == "TELEGRAM_CHAT_ID": result["telegram_chat_id"] = c.value
@@ -298,6 +308,18 @@ def get_config(user_id: str = Depends(verify_token)):
 
 @app.post("/api/config")
 def update_config(data: ConfigUpdate, user_id: str = Depends(verify_token)):
+    norm_provider = None
+    if data.ai_provider is not None:
+        norm_provider = data.ai_provider.strip().lower()
+        if norm_provider not in ("google", "openai_compatible"):
+            raise HTTPException(status_code=400, detail="ai_provider harus 'google' atau 'openai_compatible'")
+
+    norm_base_url = None
+    if data.ai_base_url is not None:
+        norm_base_url = data.ai_base_url.strip()
+        if norm_base_url and not (norm_base_url.startswith("http://") or norm_base_url.startswith("https://")):
+            raise HTTPException(status_code=400, detail="Custom Endpoint URL harus diawali http:// atau https://")
+
     db = Session()
     try:
         def update_or_create(key, value):
@@ -309,7 +331,10 @@ def update_config(data: ConfigUpdate, user_id: str = Depends(verify_token)):
                 else:
                     item.value = str(value)
 
-        update_or_create("GEMINI_MODEL", data.gemini_model)
+        update_or_create("GEMINI_MODEL", data.gemini_model.strip() if data.gemini_model is not None else None)
+        update_or_create("AI_PROVIDER", norm_provider)
+        update_or_create("AI_BASE_URL", norm_base_url)
+        update_or_create("AI_API_KEY", data.ai_api_key.strip() if data.ai_api_key is not None else None)
         update_or_create("INITIAL_BALANCE", data.initial_balance)
         if user_id == "admin@mixa.ai":
             update_or_create("TELEGRAM_BOT_TOKEN", data.telegram_token)
@@ -325,6 +350,42 @@ def update_config(data: ConfigUpdate, user_id: str = Depends(verify_token)):
         return {"message": "Konfigurasi berhasil disimpan"}
     finally:
         db.close()
+
+class AITestRequest(BaseModel):
+    ai_provider: str = "google"
+    ai_base_url: Optional[str] = ""
+    ai_api_key: Optional[str] = ""
+    gemini_model: str = "gemini-2.5-flash"
+
+@app.post("/api/config/ai_test")
+def test_ai_connection(data: AITestRequest, user_id: str = Depends(verify_token)):
+    norm_provider = (data.ai_provider or "google").strip().lower()
+    if norm_provider not in ("google", "openai_compatible"):
+        raise HTTPException(status_code=400, detail="ai_provider harus 'google' atau 'openai_compatible'")
+
+    norm_base_url = (data.ai_base_url or "").strip()
+    if norm_base_url and not (norm_base_url.startswith("http://") or norm_base_url.startswith("https://")):
+        raise HTTPException(status_code=400, detail="Custom Endpoint URL harus diawali http:// atau https://")
+
+    effective_key = (data.ai_api_key or "").strip()
+    db = Session()
+    try:
+        if not effective_key:
+            saved_cfg = load_user_ai_config(db, user_id)
+            if saved_cfg["provider"] == norm_provider and saved_cfg["api_key"]:
+                effective_key = saved_cfg["api_key"]
+    finally:
+        db.close()
+
+    res = MixaAI().test_connection(
+        model_name=(data.gemini_model or "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        provider=norm_provider,
+        base_url=norm_base_url,
+        api_key=effective_key,
+    )
+    if not res["ok"]:
+        raise HTTPException(status_code=400, detail=res["error"])
+    return res
 
 @app.get("/api/performance")
 def get_performance(user_id: str = Depends(verify_token)):
@@ -404,10 +465,13 @@ class BacktestRequest(BaseModel):
     dca_step_pct: float = 3.0
     use_trailing_stop: bool = False
     trailing_stop_pct: float = 2.0
+    fee_pct: float = 0.35
+    slippage_pct: float = 0.15
+    trailing_activation_pct: float = 1.5
 
 @app.post("/api/backtest")
 def run_backtest(req: BacktestRequest, user_id: str = Depends(verify_token)):
-    # Logika backtest dibiarkan sama karena tidak mengubah database state
+    # Logika backtest dengan estimasi biaya fee & slippage Indodax agar realistis
     try:
         from exchange_handler import IndodaxHandler
         handler = IndodaxHandler(api_key="", secret_key="", dry_run=True)
@@ -434,7 +498,10 @@ def run_backtest(req: BacktestRequest, user_id: str = Depends(verify_token)):
         highest_price = 0.0
         dca_count = 0
         total_invested = 0.0
+        total_fees_paid = 0.0
         trades = []
+        fee_rate = max(0.0, req.fee_pct) / 100.0
+        slip_rate = max(0.0, req.slippage_pct) / 100.0
         
         for i in range(50, len(df)):
             current_df = df.iloc[:i+1]
@@ -444,12 +511,14 @@ def run_backtest(req: BacktestRequest, user_id: str = Depends(verify_token)):
             
             signal = strat.analyze(current_df)
             
-            if coin_held > 0 and req.use_trailing_stop:
+            if coin_held > 0 and req.use_trailing_stop and entry_price > 0:
                 if current_price > highest_price:
                     highest_price = current_price
-                drop_pct = ((highest_price - current_price) / highest_price) * 100
-                if drop_pct >= req.trailing_stop_pct:
-                    signal = "SELL"
+                peak_pnl_pct = ((highest_price - entry_price) / entry_price) * 100
+                if peak_pnl_pct >= req.trailing_activation_pct:
+                    drop_pct = ((highest_price - current_price) / highest_price) * 100
+                    if drop_pct >= req.trailing_stop_pct:
+                        signal = "SELL"
                     
             if coin_held > 0 and signal != "SELL" and req.use_dca and dca_count < req.dca_max_orders:
                 pnl_pct = ((current_price - entry_price) / entry_price) * 100
@@ -457,38 +526,57 @@ def run_backtest(req: BacktestRequest, user_id: str = Depends(verify_token)):
                 if pnl_pct <= -drop_threshold:
                     dca_amount = float(balance * 0.5) 
                     if dca_amount > 10000:
+                        exec_price = current_price * (1.0 + slip_rate)
+                        fee = dca_amount * fee_rate
+                        net_buy = max(0.0, dca_amount - fee)
                         balance -= dca_amount
                         total_invested += dca_amount
-                        coin_held += float(dca_amount / current_price)
+                        total_fees_paid += fee
+                        coin_held += float(net_buy / exec_price)
                         entry_price = float(total_invested / coin_held)
                         highest_price = entry_price
                         dca_count += 1
-                        trades.append({"time": str(timestamp), "type": f"DCA #{dca_count}", "price": current_price, "amount": dca_amount, "pnl": None})
+                        trades.append({"time": str(timestamp), "type": f"DCA #{dca_count}", "price": exec_price, "amount": dca_amount, "pnl": None})
                         
             if signal == "BUY" and coin_held == 0:
                 buy_amount = float(balance) 
                 if buy_amount > 10000:
+                    exec_price = current_price * (1.0 + slip_rate)
+                    fee = buy_amount * fee_rate
+                    net_buy = max(0.0, buy_amount - fee)
                     balance -= buy_amount
                     total_invested = buy_amount
-                    coin_held = float(buy_amount / current_price)
-                    entry_price = current_price
+                    total_fees_paid += fee
+                    coin_held = float(net_buy / exec_price)
+                    entry_price = float(total_invested / coin_held)
                     highest_price = current_price
                     dca_count = 0
-                    trades.append({"time": str(timestamp), "type": "BUY", "price": current_price, "amount": buy_amount, "pnl": None})
+                    trades.append({"time": str(timestamp), "type": "BUY", "price": exec_price, "amount": buy_amount, "pnl": None})
                     
             elif signal == "SELL" and coin_held > 0:
-                sell_amount = float(coin_held * current_price)
-                pnl_pct = float(((current_price - entry_price) / entry_price) * 100)
-                balance += sell_amount
+                exec_price = current_price * (1.0 - slip_rate)
+                gross_sell = float(coin_held * exec_price)
+                fee = gross_sell * fee_rate
+                net_sell = max(0.0, gross_sell - fee)
+                total_fees_paid += fee
+                pnl_pct = float(((net_sell - total_invested) / total_invested) * 100) if total_invested > 0 else 0.0
+                balance += net_sell
                 coin_held = 0.0
-                trades.append({"time": str(timestamp), "type": "SELL", "price": current_price, "amount": sell_amount, "pnl": pnl_pct})
+                total_invested = 0.0
+                entry_price = 0.0
+                highest_price = 0.0
+                trades.append({"time": str(timestamp), "type": "SELL", "price": exec_price, "amount": net_sell, "pnl": pnl_pct})
                 
         if coin_held > 0:
             current_price = float(df.iloc[-1]['close'])
-            sell_amount = float(coin_held * current_price)
-            pnl_pct = float(((current_price - entry_price) / entry_price) * 100)
-            balance += sell_amount
-            trades.append({"time": str(df.iloc[-1]['timestamp']), "type": "SELL (END)", "price": current_price, "amount": sell_amount, "pnl": pnl_pct})
+            exec_price = current_price * (1.0 - slip_rate)
+            gross_sell = float(coin_held * exec_price)
+            fee = gross_sell * fee_rate
+            net_sell = max(0.0, gross_sell - fee)
+            total_fees_paid += fee
+            pnl_pct = float(((net_sell - total_invested) / total_invested) * 100) if total_invested > 0 else 0.0
+            balance += net_sell
+            trades.append({"time": str(df.iloc[-1]['timestamp']), "type": "SELL (END)", "price": exec_price, "amount": net_sell, "pnl": pnl_pct})
             
         net_profit = float(balance - capital)
         net_profit_pct = float((net_profit / capital) * 100)
@@ -502,6 +590,9 @@ def run_backtest(req: BacktestRequest, user_id: str = Depends(verify_token)):
             "net_profit_pct": net_profit_pct,
             "win_rate": win_rate,
             "total_trades": total_closed_trades,
+            "fee_pct_per_side": float(req.fee_pct),
+            "slippage_pct": float(req.slippage_pct),
+            "total_fees_paid": round(total_fees_paid, 2),
             "trades": trades
         }
     except Exception as e:
@@ -1074,8 +1165,7 @@ def ask_office_agent(req: OfficeAskRequest, user_id: str = Depends(verify_token)
     db = Session()
     try:
         snapshot = _build_office_snapshot(db, user_id)
-        model_conf = db.query(AppConfig).filter_by(user_id=user_id, key="gemini_model").first()
-        model_name = model_conf.value if model_conf and model_conf.value else "gemini-2.5-flash"
+        ai_cfg = load_user_ai_config(db, user_id)
 
         lines = [
             f"Mood Kantor: {snapshot['mood'].upper()}",
@@ -1089,7 +1179,13 @@ def ask_office_agent(req: OfficeAskRequest, user_id: str = Depends(verify_token)
             lines.append(f"Fokus Koin Diminta: {req.symbol}")
 
         ai = MixaAI()
-        consensus = ai.get_office_consensus("\n".join(lines), req.question, req.role, model_name=model_name)
+        consensus = ai.get_office_consensus(
+            "\n".join(lines),
+            req.question,
+            req.role,
+            model_name=ai_cfg["model"],
+            ai_config=ai_cfg,
+        )
         return {"role": req.role, "question": req.question, "consensus": consensus}
     finally:
         db.close()
