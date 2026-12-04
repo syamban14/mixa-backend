@@ -14,6 +14,11 @@ from database import (
 )
 from mixa_ai import _strip_json_wrappers
 from strategy import compute_rsi
+from onchain_radar import (
+    get_macro_onchain_snapshot,
+    get_coin_onchain_signal,
+    format_onchain_for_prompt,
+)
 
 INDODAX_MIN_ORDER_IDR = 10500.0
 
@@ -369,12 +374,14 @@ def check_hard_safety_rails(
 
 
 def evaluate_news_scout_ai(mixa, db_session, user_id: str, news_list: list, ai_config: dict) -> dict:
-    """News Scout AI mengevaluasi headline berita kripto terbaru & memperbarui status di DB."""
+    """News Scout AI mengevaluasi headline berita kripto terbaru + radar on-chain & memperbarui status di DB."""
+    macro_onchain = get_macro_onchain_snapshot()
     fallback = {
-        "sentiment": "NEUTRAL",
+        "sentiment": macro_onchain.get("macro_bias", "NEUTRAL"),
         "score": 0,
-        "headline": "Pasar berita relatif tenang; tidak ada katalis ekstrem yang terdeteksi.",
+        "headline": f"Berita tenang. {macro_onchain.get('summary', '')}".strip(),
         "risk_alert": "",
+        "macro_onchain": macro_onchain,
     }
 
     if not news_list:
@@ -385,7 +392,7 @@ def evaluate_news_scout_ai(mixa, db_session, user_id: str, news_list: list, ai_c
             symbol="PORTFOLIO",
             role="News & Market Scout",
             state="monitoring",
-            action="NEUTRAL",
+            action=fallback["sentiment"],
             confidence=60,
             position_size_mult=1.0,
             headline=fallback["headline"],
@@ -396,7 +403,10 @@ def evaluate_news_scout_ai(mixa, db_session, user_id: str, news_list: list, ai_c
     news_str = "\n".join(f"- {n}" for n in news_list[:6])
     prompt = f"""
 Anda adalah News Scout AI di MIXA Quantitative Trading Desk.
-Analisis daftar berita kripto terkini berikut dan simpulkan dampaknya terhadap risiko entry spot Indodax dalam jangka pendek.
+Analisis daftar berita kripto terkini dan suhu jaringan on-chain berikut untuk menyimpulkan risiko entry spot Indodax.
+
+RADAR ON-CHAIN MAKRO (Read-Only):
+{macro_onchain.get('summary', 'Netral')}
 
 BERITA TERKINI:
 {news_str}
@@ -405,7 +415,7 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
 {{
   "sentiment": "BULLISH",
   "score": 35,
-  "headline": "Ringkasan kondisi berita maksimal 1 kalimat tajam dalam Bahasa Indonesia.",
+  "headline": "Ringkasan kondisi berita & on-chain maksimal 1 kalimat tajam dalam Bahasa Indonesia.",
   "risk_alert": "Peringatan risiko jika ada hack/FUD/regulasi keras, atau string kosong."
 }}
 Aturan:
@@ -433,6 +443,7 @@ Aturan:
             "score": score,
             "headline": headline,
             "risk_alert": risk_alert,
+            "macro_onchain": macro_onchain,
         }
 
         upsert_agent_state(
@@ -531,6 +542,9 @@ def evaluate_coin_committee_ai(
     cols = [c for c in ["timestamp", "open", "high", "low", "close", "volume"] if c in recent_closed.columns]
     chart_str = recent_closed[cols].to_string(index=False) if not recent_closed.empty else "N/A"
     news_info = news_digest or {"sentiment": "NEUTRAL", "score": 0, "headline": "Netral"}
+    macro_onchain = (news_info.get("macro_onchain") if isinstance(news_info, dict) else None) or get_macro_onchain_snapshot()
+    coin_onchain = get_coin_onchain_signal(symbol)
+    onchain_block = format_onchain_for_prompt(symbol, macro_onchain, coin_onchain)
 
     prompt = f"""
 Anda adalah Komite Investasi AI Otonom MIXA yang mengelola koin {symbol}.
@@ -545,6 +559,8 @@ KONDISI PASAR {symbol}:
 - Status Posisi: {"MEMEGANG ASET (Entry Rp " + f"{entry_price:,.0f}" + f", PnL {unrealized_pnl:+.2f}%)" if has_pos else "TIDAK MEMEGANG ASET (Siap Entry jika aman)"}
 - Rasio Orderbook Jual/Beli (Whale Radar): {whale_ratio:.2f}x (>=3.0 berarti tembok jual berat)
 - Sentimen News Scout AI: {news_info.get('sentiment')} (skor {news_info.get('score')}) - {news_info.get('headline')}
+
+{onchain_block}
 
 6 CANDLE CLOSE TERAKHIR:
 {chart_str}
@@ -650,6 +666,10 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             "win_rate": learning_ctx["coin_win_rate"],
             "target_buy_price": target_buy_price,
             "target_buy_reason": target_buy_reason,
+            "onchain_sentiment": coin_onchain.get("onchain_sentiment", "NEUTRAL"),
+            "dex_buy_sell_ratio_1h": coin_onchain.get("dex_buy_sell_ratio_1h", 1.0),
+            "dex_volume_24h_usd": coin_onchain.get("dex_volume_24h_usd", 0.0),
+            "onchain_summary": coin_onchain.get("summary", ""),
         })
 
         upsert_agent_state(
@@ -995,6 +1015,9 @@ def evaluate_dca_gatekeeper_ai(
     cols = [c for c in ["timestamp", "open", "high", "low", "close", "volume"] if c in recent_closed.columns]
     chart_str = recent_closed[cols].to_string(index=False) if not recent_closed.empty else "N/A"
     news_info = news_digest or {"sentiment": "NEUTRAL", "score": 0, "headline": "Netral"}
+    macro_onchain = (news_info.get("macro_onchain") if isinstance(news_info, dict) else None) or get_macro_onchain_snapshot()
+    coin_onchain = get_coin_onchain_signal(symbol)
+    onchain_block = format_onchain_for_prompt(symbol, macro_onchain, coin_onchain)
 
     prompt = f"""
 Anda adalah Risk Officer AI & AI Fund Manager di MIXA Trading Desk.
@@ -1005,6 +1028,8 @@ DATA KONDISI {symbol}:
 - Harga Saat Ini: Rp {current_price:,.0f}
 - RSI-14 (Candle Close): {rsi_val:.2f}
 - Sentimen Berita: {news_info.get('sentiment')} ({news_info.get('score')}) - {news_info.get('headline')}
+
+{onchain_block}
 
 6 CANDLE CLOSE TERAKHIR:
 {chart_str}
@@ -1156,6 +1181,7 @@ def run_ai_internal_meeting_and_curate(
         })
 
     market_candidates = []
+    cand_onchain_map = {}
     rsi_checked = 0
     for mk in (top_volume or [])[:12]:
         sym = mk.get("symbol")
@@ -1180,8 +1206,13 @@ def run_ai_internal_meeting_and_curate(
         if p > 0:
             price_lookup[sym] = p
 
+        onchain_sig = None
+        if len(cand_onchain_map) < 5:
+            onchain_sig = get_coin_onchain_signal(sym)
+            cand_onchain_map[sym] = onchain_sig
+
         m_ctx = build_db_learning_context(db_session, user_id, sym)
-        market_candidates.append({
+        cand_row = {
             "symbol": sym,
             "price": p,
             "change_24h": round(float(mk.get("change") or 0.0), 2),
@@ -1189,20 +1220,29 @@ def run_ai_internal_meeting_and_curate(
             "rsi_15m": rsi_est,
             "db_win_rate": m_ctx["coin_win_rate"],
             "db_trades": m_ctx["coin_trades"],
-        })
+        }
+        if onchain_sig:
+            cand_row["onchain_sentiment"] = onchain_sig.get("onchain_sentiment", "NEUTRAL")
+            cand_row["dex_buy_sell_ratio_1h"] = onchain_sig.get("dex_buy_sell_ratio_1h", 1.0)
+            cand_row["dex_volume_24h_usd"] = onchain_sig.get("dex_volume_24h_usd", 0.0)
+        market_candidates.append(cand_row)
 
     news_digest = evaluate_news_scout_ai(mixa, db_session, user_id, news_list or [], ai_config)
+    macro_onchain = news_digest.get("macro_onchain") or get_macro_onchain_snapshot()
     portfolio_ctx = build_db_learning_context(db_session, user_id, "PORTFOLIO")
     min_buy_idr, max_buy_idr, affordable_slots = compute_coin_capital_bounds(idr_balance)
 
     prompt = f"""
 Anda adalah Rapat Komite Riset & Manajemen Portofolio Internal MIXA Trading Office.
 Seluruh karakter hadir membawa riset masing-masing dan mengambil keputusan final portofolio Bot Management:
-- News Scout AI: membawa sentimen berita ({news_digest.get('sentiment')} skor {news_digest.get('score')}: {news_digest.get('headline')}) & kandidat trending pasar Indodax.
+- News Scout AI: membawa sentimen berita ({news_digest.get('sentiment')} skor {news_digest.get('score')}: {news_digest.get('headline')}) + suhu on-chain makro ({macro_onchain.get('summary')}) & kandidat pasar Indodax.
 - Quant Researcher AI: menentukan strategi optimal (MA Crossover, RSI Breakout, Bollinger Bands, Grid Trading, atau Gemini AI), TP/SL realistis (TP >= 2.5% agar menang fee Indodax), dan Macro Trend 4H.
-- Risk Officer AI: menilai mana koin yang lesu sementara (NONAKTIFKAN), mana yang buruk/berbahaya (HAPUS permanen), mengaktifkan Trailing Stop / Whale Radar / DCA secara tepat, serta melarang penyentuhan koin yang sedang HOLD posisi.
+- Risk Officer AI: menilai mana koin yang lesu sementara (NONAKTIFKAN), mana yang buruk/berbahaya (HAPUS permanen), memperhatikan sinyal DEX buy/sell on-chain agar tidak melawan arus whale, mengaktifkan Trailing Stop / Whale Radar / DCA secara tepat, serta melarang penyentuhan koin yang sedang HOLD posisi.
 - Per-Coin Execution Specialists: menetapkan target harga beli optimal ("target_buy_price" dalam Rupiah, rentang -3% s/d +0.3% dari harga saat ini).
 - AI Fund Manager: pemimpin rapat yang menetapkan kuota maksimal {max_active_coins} koin aktif, alokasi modal UNIK per koin ("buy_amount" & "allocation_reason") sesuai profil likuiditas/risiko/win rate tiap koin, notulen rapat, serta Usulan War Room berbasis AI.
+
+KONDISI ON-CHAIN MAKRO (READ-ONLY BLOCKCHAIN, EKSEKUSI TETAP INDODAX):
+- {macro_onchain.get('summary', 'Netral')}
 
 KONDISI SALDO & HISTORI PORTOFOLIO DB:
 - Saldo IDR Tersedia: Rp {idr_balance:,.0f}
@@ -1458,11 +1498,16 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
     for sym, params in configured_for_spec:
         spec_id = coin_specialist_id(sym)
         prev_details = _load_agent_details(db_session, user_id, spec_id)
+        onchain_sig = cand_onchain_map.get(sym) or get_coin_onchain_signal(sym, cached_only=True)
         prev_details.update({
             "target_buy_price": params["target_buy_price"],
             "target_buy_reason": params["target_buy_reason"],
             "allocation_pct": params.get("allocation_pct", 0.0),
             "allocation_reason": params.get("allocation_reason", ""),
+            "onchain_sentiment": onchain_sig.get("onchain_sentiment", "NEUTRAL"),
+            "dex_buy_sell_ratio_1h": onchain_sig.get("dex_buy_sell_ratio_1h", 1.0),
+            "dex_volume_24h_usd": onchain_sig.get("dex_volume_24h_usd", 0.0),
+            "onchain_summary": onchain_sig.get("summary", ""),
             "auto_configured": True,
             "strategy": params["strategy"],
         })

@@ -25,6 +25,11 @@ from agent_brain import (
 from screener import fetch_trending_tickers
 from exchange_handler import IndodaxHandler
 from news_scraper import NewsScraper
+from onchain_radar import (
+    get_macro_onchain_snapshot,
+    get_coin_onchain_signal,
+    format_onchain_for_prompt,
+)
 
 app = FastAPI(title="Indodax AutoTrade API (SaaS Edition)")
 
@@ -247,6 +252,9 @@ def get_bot_status(user_id: str = Depends(verify_token)):
                 "ai_target_reason": str(cyc_det.get("target_buy_reason") or ""),
                 "ai_allocation_pct": float(cyc_det.get("allocation_pct") or 0.0),
                 "ai_allocation_reason": str(cyc_det.get("allocation_reason") or ""),
+                "ai_onchain_sentiment": str(cyc_det.get("onchain_sentiment") or ""),
+                "ai_dex_ratio_1h": float(cyc_det.get("dex_buy_sell_ratio_1h") or 0.0),
+                "ai_onchain_summary": str(cyc_det.get("onchain_summary") or ""),
                 "ai_auto_configured": bool(cyc_det.get("auto_configured", False)),
                 "ai_confidence": int(cyc.confidence or 0) if cyc else 0,
                 "ai_position_size_mult": float(cyc.position_size_mult or 1.0) if cyc else 1.0,
@@ -1221,6 +1229,9 @@ def _build_office_snapshot(db, user_id: str) -> dict:
             "target_buy_reason": str(cyc_det.get("target_buy_reason") or ""),
             "allocation_pct": float(cyc_det.get("allocation_pct") or 0.0),
             "allocation_reason": str(cyc_det.get("allocation_reason") or ""),
+            "onchain_sentiment": str(cyc_det.get("onchain_sentiment") or ""),
+            "dex_buy_sell_ratio_1h": float(cyc_det.get("dex_buy_sell_ratio_1h") or 0.0),
+            "onchain_summary": str(cyc_det.get("onchain_summary") or ""),
             "auto_configured": bool(cyc_det.get("auto_configured", False)),
             "ai_powered": cyc is not None,
             "updated_at": cyc.updated_at.isoformat() if (cyc and cyc.updated_at) else None,
@@ -1330,6 +1341,17 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         seen_rec_keys.add(r_key)
         merged_recs.append(rec)
 
+    onchain_macro = get_macro_onchain_snapshot(cached_only=True)
+    if not onchain_macro.get("fetched_at"):
+        ns_cyc = cycle_map.get("news_scout")
+        if ns_cyc and ns_cyc.details_json:
+            try:
+                ns_det = json.loads(ns_cyc.details_json)
+                if isinstance(ns_det, dict) and isinstance(ns_det.get("macro_onchain"), dict):
+                    onchain_macro = ns_det["macro_onchain"]
+            except Exception:
+                pass
+
     return {
         "timestamp": get_wib_time().isoformat(),
         "mood": mood,
@@ -1342,6 +1364,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         "agents": agents,
         "coin_specialists": coin_specialists,
         "latest_meeting": latest_meeting,
+        "onchain_macro": onchain_macro,
         "recent_memories": [
             {
                 "id": m.id,
@@ -1397,6 +1420,17 @@ def get_office_briefing(user_id: str = Depends(verify_token)):
         db.close()
 
 
+@app.get("/api/office/onchain")
+def get_office_onchain(
+    symbol: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+    user_id: str = Depends(verify_token),
+):
+    macro = get_macro_onchain_snapshot(force_refresh=refresh)
+    coin_sig = get_coin_onchain_signal(symbol, ttl_sec=0 if refresh else 600) if symbol else None
+    return {"macro": macro, "coin": coin_sig}
+
+
 @app.get("/api/office/memories")
 def get_office_memories(symbol: Optional[str] = Query(default=None), user_id: str = Depends(verify_token)):
     db = Session()
@@ -1439,6 +1473,12 @@ def ask_office_agent(req: OfficeAskRequest, user_id: str = Depends(verify_token)
         ai_cfg = load_user_ai_config(db, user_id)
         learning_ctx = build_db_learning_context(db, user_id, req.symbol or "PORTFOLIO")
 
+        onchain_block = format_onchain_for_prompt(
+            req.symbol or "BTC/IDR",
+            get_macro_onchain_snapshot(),
+            get_coin_onchain_signal(req.symbol) if req.symbol else None,
+        )
+
         lines = [
             f"Mood Kantor: {snapshot['mood'].upper()}",
             f"Total Aset: Rp {snapshot['total_asset_idr']:,.0f} (Global PnL: {snapshot['global_pnl_pct']:+.2f}%)",
@@ -1446,6 +1486,7 @@ def ask_office_agent(req: OfficeAskRequest, user_id: str = Depends(verify_token)
                 f"{c['symbol']} Rp {c['price']:,.0f} [{c['signal']}, PnL {c['pnl_pct']:+.2f}%]"
                 for c in snapshot["coins"][:6]
             ),
+            onchain_block,
             learning_ctx["prompt_block"],
         ]
         if req.symbol:
