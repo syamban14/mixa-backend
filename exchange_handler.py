@@ -94,27 +94,33 @@ class IndodaxHandler:
             logging.error(f"Error mengambil harga terkini Indodax untuk {symbol}: {e}")
             return 0.0
 
-    def place_buy_order(self, symbol: str, amount_idr: float) -> dict:
-        """Mengeksekusi order Beli dengan pseudo-Market (Limit Order +1% slippage) di Indodax."""
+    def place_buy_order(self, symbol: str, amount_idr: float, limit_price: float = None) -> dict:
+        """Mengeksekusi order Beli Smart Limit Order (menggunakan target_buy_price AI atau +0.3% anti-slippage)."""
+        current_price = float(self.get_current_price(symbol) or 0.0)
+        if limit_price is not None and float(limit_price) > 0:
+            req_limit = float(limit_price)
+            if current_price > 0:
+                buy_price = max(current_price * 0.97, min(current_price * 1.003, req_limit))
+            else:
+                buy_price = req_limit
+        else:
+            buy_price = (current_price * 1.003) if current_price > 0 else 0.0
+
         if self.dry_run:
-            logging.info(f"[DRY RUN] Eksekusi Beli di Indodax {symbol} senilai Rp {amount_idr}")
-            return {"status": "dry_run", "side": "buy"}
-            
+            logging.info(
+                f"[DRY RUN] Eksekusi Beli Smart Limit {symbol} Rp {amount_idr:,.0f} @ Rp {buy_price:,.0f}"
+            )
+            return {"status": "dry_run", "side": "buy", "executed_limit_price": round(buy_price, 6)}
+
         try:
-            current_price = self.get_current_price(symbol)
-            if current_price <= 0:
+            if buy_price <= 0:
                 return {}
-            amount_base = amount_idr / current_price
-            
-            # API Indodax tidak mendukung Market Order murni. 
-            # Kita gunakan Limit Order dengan harga beli +1% agar langsung Match (Pseudo-Market)
-            buy_price = current_price * 1.01 
-            
+
             # Gunakan Raw POST Trade untuk menghindari bug intercept parameter CCXT
             market = self.exchange.market(symbol)
             market_id = market['id']
             price_str = self.exchange.price_to_precision(symbol, buy_price)
-            
+
             params = {
                 "pair": market_id,
                 "type": "buy",
@@ -122,15 +128,17 @@ class IndodaxHandler:
                 "idr": str(amount_idr), # V1 format
                 "quote_quantity": str(amount_idr) # V2 format fallback
             }
-            
+
             logging.info(f"Mengirim Raw POST Trade BUY ke Indodax: {params}")
-            
+
             # Call ccxt implicit private endpoint
             if hasattr(self.exchange, 'private_post_trade'):
                 order = self.exchange.private_post_trade(params)
             else:
                 order = self.exchange.privatePostTrade(params)
-                
+
+            if isinstance(order, dict):
+                order["executed_limit_price"] = float(buy_price)
             logging.info(f"BUY Order Indodax BERHASIL: {order}")
             return order
         except Exception as e:

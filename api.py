@@ -19,7 +19,12 @@ from agent_brain import (
     load_user_autonomy_config,
     check_hard_safety_rails,
     coin_specialist_id,
+    run_ai_internal_meeting_and_curate,
+    VALID_STRATEGIES,
 )
+from screener import fetch_trending_tickers
+from exchange_handler import IndodaxHandler
+from news_scraper import NewsScraper
 
 app = FastAPI(title="Indodax AutoTrade API (SaaS Edition)")
 
@@ -186,6 +191,8 @@ def get_bot_status(user_id: str = Depends(verify_token)):
         import os
         cooldown_hours = float(os.getenv('COOLDOWN_HOURS', 2.0))
         states = db.query(BotState).filter_by(user_id=user_id).all()
+        cycle_rows = db.query(AgentCycleState).filter_by(user_id=user_id).all()
+        cycle_map = {r.agent_id: r for r in cycle_rows}
         result = []
         for state in states:
             cooldown_remaining_minutes = 0
@@ -194,6 +201,16 @@ def get_bot_status(user_id: str = Depends(verify_token)):
                 elapsed = (get_wib_time() - last_sell.timestamp).total_seconds()
                 if elapsed < cooldown_hours * 3600:
                     cooldown_remaining_minutes = int((cooldown_hours * 3600 - elapsed) / 60)
+
+            cyc = cycle_map.get(coin_specialist_id(state.symbol))
+            cyc_det = {}
+            if cyc and cyc.details_json:
+                try:
+                    parsed_det = json.loads(cyc.details_json)
+                    if isinstance(parsed_det, dict):
+                        cyc_det = parsed_det
+                except Exception:
+                    cyc_det = {}
             
             result.append({
                 "symbol": state.symbol,
@@ -226,6 +243,11 @@ def get_bot_status(user_id: str = Depends(verify_token)):
                 "use_whale_radar": bool(state.use_whale_radar),
                 "use_autotune": bool(state.use_autotune),
                 "cooldown_remaining_minutes": cooldown_remaining_minutes,
+                "ai_target_buy_price": float(cyc_det.get("target_buy_price") or 0.0),
+                "ai_target_reason": str(cyc_det.get("target_buy_reason") or ""),
+                "ai_auto_configured": bool(cyc_det.get("auto_configured", False)),
+                "ai_confidence": int(cyc.confidence or 0) if cyc else 0,
+                "ai_position_size_mult": float(cyc.position_size_mult or 1.0) if cyc else 1.0,
                 "last_update": state.last_update.isoformat() if state.last_update else None
             })
         return result
@@ -269,6 +291,7 @@ class ConfigUpdate(BaseModel):
     ai_base_url: Optional[str] = None
     ai_api_key: Optional[str] = None
     ai_autonomous_enabled: Optional[bool] = None
+    ai_portfolio_manager_enabled: Optional[bool] = None
     daily_max_loss_pct: Optional[float] = None
     ai_min_confidence: Optional[int] = None
     initial_balance: Optional[float] = None
@@ -291,6 +314,7 @@ def get_config(user_id: str = Depends(verify_token)):
             "ai_base_url": "",
             "ai_api_key": "",
             "ai_autonomous_enabled": True,
+            "ai_portfolio_manager_enabled": True,
             "daily_max_loss_pct": 3.0,
             "ai_min_confidence": 60,
             "has_server_default_ai_key": bool(os.getenv("GEMINI_API_KEY", "")),
@@ -308,6 +332,7 @@ def get_config(user_id: str = Depends(verify_token)):
             elif c.key == "AI_BASE_URL": result["ai_base_url"] = c.value or ""
             elif c.key == "AI_API_KEY": result["ai_api_key"] = c.value or ""
             elif c.key == "AI_AUTONOMOUS_ENABLED": result["ai_autonomous_enabled"] = (c.value or "True").strip().lower() in ("true", "1", "yes", "t")
+            elif c.key == "AI_PORTFOLIO_MANAGER_ENABLED": result["ai_portfolio_manager_enabled"] = (c.value or "True").strip().lower() in ("true", "1", "yes", "t")
             elif c.key == "DAILY_MAX_LOSS_PCT": result["daily_max_loss_pct"] = float(c.value) if c.value else 3.0
             elif c.key == "AI_MIN_CONFIDENCE": result["ai_min_confidence"] = int(float(c.value)) if c.value else 60
             elif c.key == "INITIAL_BALANCE": result["initial_balance"] = float(c.value) if c.value else 0.0
@@ -360,6 +385,8 @@ def update_config(data: ConfigUpdate, user_id: str = Depends(verify_token)):
         update_or_create("AI_API_KEY", data.ai_api_key.strip() if data.ai_api_key is not None else None)
         if data.ai_autonomous_enabled is not None:
             update_or_create("AI_AUTONOMOUS_ENABLED", str(data.ai_autonomous_enabled))
+        if data.ai_portfolio_manager_enabled is not None:
+            update_or_create("AI_PORTFOLIO_MANAGER_ENABLED", str(data.ai_portfolio_manager_enabled))
         if norm_daily_loss is not None:
             update_or_create("DAILY_MAX_LOSS_PCT", str(norm_daily_loss))
         if norm_min_conf is not None:
@@ -1160,6 +1187,14 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         cs_win_rate = round((st_agg["wins"] / st_agg["count"]) * 100.0, 1) if st_agg["count"] > 0 else 0.0
 
         cyc = cycle_map.get(spec_id)
+        cyc_det = {}
+        if cyc and cyc.details_json:
+            try:
+                parsed_det = json.loads(cyc.details_json)
+                if isinstance(parsed_det, dict):
+                    cyc_det = parsed_det
+            except Exception:
+                cyc_det = {}
         coin_specialists.append({
             "id": spec_id,
             "symbol": state.symbol,
@@ -1180,6 +1215,9 @@ def _build_office_snapshot(db, user_id: str) -> dict:
             "win_rate": cs_win_rate,
             "trade_count": st_agg["count"],
             "latest_lesson": latest_lesson_by_coin.get(state.symbol, ""),
+            "target_buy_price": float(cyc_det.get("target_buy_price") or 0.0),
+            "target_buy_reason": str(cyc_det.get("target_buy_reason") or ""),
+            "auto_configured": bool(cyc_det.get("auto_configured", False)),
             "ai_powered": cyc is not None,
             "updated_at": cyc.updated_at.isoformat() if (cyc and cyc.updated_at) else None,
         })
@@ -1265,6 +1303,29 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         }),
     ]
 
+    fm_cyc = cycle_map.get("fund_manager")
+    latest_meeting = None
+    ai_war_recs = []
+    if fm_cyc and fm_cyc.details_json:
+        try:
+            fm_det = json.loads(fm_cyc.details_json)
+            if isinstance(fm_det, dict):
+                if isinstance(fm_det.get("latest_meeting"), dict):
+                    latest_meeting = fm_det["latest_meeting"]
+                if isinstance(fm_det.get("war_room_recommendations"), list):
+                    ai_war_recs = fm_det["war_room_recommendations"]
+        except Exception:
+            pass
+
+    merged_recs = []
+    seen_rec_keys = set()
+    for rec in ai_war_recs + recommendations:
+        r_key = (rec.get("symbol"), rec.get("action_type"))
+        if r_key in seen_rec_keys:
+            continue
+        seen_rec_keys.add(r_key)
+        merged_recs.append(rec)
+
     return {
         "timestamp": get_wib_time().isoformat(),
         "mood": mood,
@@ -1276,6 +1337,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         "coins": coin_summaries,
         "agents": agents,
         "coin_specialists": coin_specialists,
+        "latest_meeting": latest_meeting,
         "recent_memories": [
             {
                 "id": m.id,
@@ -1292,6 +1354,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         ],
         "safety_status": {
             "ai_autonomous_enabled": autonomy_cfg["ai_autonomous_enabled"],
+            "ai_portfolio_manager_enabled": autonomy_cfg["ai_portfolio_manager_enabled"],
             "daily_realized_pnl_pct": safety["daily_realized_pnl_pct"],
             "daily_max_loss_pct": autonomy_cfg["daily_max_loss_pct"],
             "ai_min_confidence": autonomy_cfg["ai_min_confidence"],
@@ -1301,7 +1364,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
             "total_lessons_learned": total_lessons_learned,
             "portfolio_win_rate": portfolio_ctx["portfolio_win_rate"],
         },
-        "recommendations": recommendations[:5],
+        "recommendations": merged_recs[:5],
         "notifications": [
             {"id": n.id, "message": n.message, "type": n.type, "timestamp": n.timestamp.isoformat() if n.timestamp else None}
             for n in notifs
@@ -1415,35 +1478,80 @@ def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(v
 
         if req.approve:
             state = db.query(BotState).filter_by(user_id=user_id, symbol=req.symbol).first()
-            if not state:
-                raise HTTPException(status_code=404, detail=f"Koin {req.symbol} tidak ditemukan")
 
-            if req.action_type == "enable_trailing_stop":
-                state.use_trailing_stop = 1
-                state.trailing_stop_pct = float(params.get("trailing_stop_pct", 2.0))
-                applied_message = f"Trailing Stop {state.trailing_stop_pct}% diaktifkan pada {req.symbol}."
-            elif req.action_type == "enable_whale_radar":
-                state.use_whale_radar = 1
-                applied_message = f"Whale Radar diaktifkan pada {req.symbol}."
-            elif req.action_type == "enable_dca":
-                state.use_dca = 1
-                state.dca_max_orders = int(params.get("dca_max_orders", 3))
-                state.dca_step_pct = float(params.get("dca_step_pct", 3.0))
-                applied_message = f"DCA (max {state.dca_max_orders} order, step {state.dca_step_pct}%) diaktifkan pada {req.symbol}."
-            elif req.action_type == "enable_autotune":
-                state.use_autotune = 1
-                applied_message = f"Autopilot 4 Jam diaktifkan pada {req.symbol}."
-            elif req.action_type == "toggle_bot_active":
-                state.is_active = 0 if state.is_active == 1 else 1
-                applied_message = f"Status bot {req.symbol} diubah menjadi {'AKTIF' if state.is_active == 1 else 'NONAKTIF'}."
-            elif req.action_type == "adjust_tp_sl":
+            if req.action_type == "add_coin":
+                if not state:
+                    state = BotState(user_id=user_id, symbol=req.symbol, is_active=1, signal="HOLD", mode="AUTO")
+                    db.add(state)
+                else:
+                    state.is_active = 1
+                if params.get("strategy") in VALID_STRATEGIES:
+                    state.strategy = params["strategy"]
                 if "take_profit_pct" in params:
-                    state.take_profit_pct = float(params["take_profit_pct"])
+                    state.take_profit_pct = max(2.5, min(15.0, float(params["take_profit_pct"])))
                 if "stop_loss_pct" in params:
-                    state.stop_loss_pct = float(params["stop_loss_pct"])
-                applied_message = f"TP/SL {req.symbol} diperbarui ({state.take_profit_pct}% / {state.stop_loss_pct}%)."
+                    state.stop_loss_pct = max(2.0, min(8.0, float(params["stop_loss_pct"])))
+                if "buy_amount" in params:
+                    state.buy_amount = max(15000.0, float(params["buy_amount"]))
+                applied_message = f"Koin {req.symbol} ditambahkan/diaktifkan dengan strategi {state.strategy}."
             else:
-                applied_message = f"Aksi {req.action_type} dicatat."
+                if not state:
+                    raise HTTPException(status_code=404, detail=f"Koin {req.symbol} tidak ditemukan")
+
+                if req.action_type == "enable_trailing_stop":
+                    state.use_trailing_stop = 1
+                    state.trailing_stop_pct = float(params.get("trailing_stop_pct", 2.0))
+                    applied_message = f"Trailing Stop {state.trailing_stop_pct}% diaktifkan pada {req.symbol}."
+                elif req.action_type == "enable_whale_radar":
+                    state.use_whale_radar = 1
+                    applied_message = f"Whale Radar diaktifkan pada {req.symbol}."
+                elif req.action_type == "enable_dca":
+                    state.use_dca = 1
+                    state.dca_max_orders = int(params.get("dca_max_orders", 3))
+                    state.dca_step_pct = float(params.get("dca_step_pct", 3.0))
+                    applied_message = f"DCA (max {state.dca_max_orders} order, step {state.dca_step_pct}%) diaktifkan pada {req.symbol}."
+                elif req.action_type == "enable_autotune":
+                    state.use_autotune = 1
+                    applied_message = f"Autopilot 4 Jam diaktifkan pada {req.symbol}."
+                elif req.action_type == "toggle_bot_active":
+                    state.is_active = 0 if state.is_active == 1 else 1
+                    applied_message = f"Status bot {req.symbol} diubah menjadi {'AKTIF' if state.is_active == 1 else 'NONAKTIF'}."
+                elif req.action_type == "deactivate_coin":
+                    if (state.entry_price or 0.0) > 0:
+                        raise HTTPException(status_code=400, detail=f"{req.symbol} sedang memegang posisi terbuka dan tidak boleh dinonaktifkan.")
+                    state.is_active = 0
+                    applied_message = f"Koin {req.symbol} dinonaktifkan sementara."
+                elif req.action_type == "delete_coin":
+                    if (state.entry_price or 0.0) > 0:
+                        raise HTTPException(status_code=400, detail=f"{req.symbol} sedang memegang posisi terbuka dan tidak boleh dihapus.")
+                    db.delete(state)
+                    applied_message = f"Koin {req.symbol} dihapus dari portofolio."
+                elif req.action_type in ("adjust_tp_sl", "apply_ai_config"):
+                    has_pos = (state.entry_price or 0.0) > 0
+                    if not has_pos:
+                        if params.get("strategy") in VALID_STRATEGIES:
+                            state.strategy = params["strategy"]
+                        if "take_profit_pct" in params:
+                            state.take_profit_pct = max(2.5, min(15.0, float(params["take_profit_pct"])))
+                        if "stop_loss_pct" in params:
+                            state.stop_loss_pct = max(2.0, min(8.0, float(params["stop_loss_pct"])))
+                        if "buy_amount" in params:
+                            state.buy_amount = max(15000.0, float(params["buy_amount"]))
+                        if "use_dca" in params:
+                            state.use_dca = 1 if params["use_dca"] else 0
+                        if "use_macro_trend" in params:
+                            state.use_macro_trend = 1 if params["use_macro_trend"] else 0
+                        if "use_autotune" in params:
+                            state.use_autotune = 1 if params["use_autotune"] else 0
+                    if params.get("use_trailing_stop"):
+                        state.use_trailing_stop = 1
+                        if "trailing_stop_pct" in params:
+                            state.trailing_stop_pct = float(params["trailing_stop_pct"])
+                    if params.get("use_whale_radar"):
+                        state.use_whale_radar = 1
+                    applied_message = f"Konfigurasi AI untuk {req.symbol} diterapkan ({state.strategy}, TP {state.take_profit_pct}% / SL {state.stop_loss_pct}%)."
+                else:
+                    applied_message = f"Aksi {req.action_type} dicatat."
 
             db.add(Notification(
                 user_id=user_id,
@@ -1464,6 +1572,53 @@ def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(v
         return {
             "status": "approved" if req.approve else "dismissed",
             "message": applied_message,
+            "snapshot": _build_office_snapshot(db, user_id),
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/office/curate")
+def trigger_ai_internal_curation(user_id: str = Depends(verify_token)):
+    """Memicu riset pasar & rapat internal tim AI untuk kurasi Bot Management & Usulan War Room."""
+    db = Session()
+    try:
+        dry_run = os.getenv("DRY_RUN", "True").lower() in ("true", "1", "t")
+        api_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
+        sec_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
+        max_c_conf = db.query(AppConfig).filter_by(user_id=user_id, key="MAX_ACTIVE_COINS").first()
+        max_coins = int(max_c_conf.value) if max_c_conf and max_c_conf.value else 5
+
+        has_keys = bool(api_conf and sec_conf and api_conf.value and sec_conf.value)
+        executor = IndodaxHandler(
+            api_key=api_conf.value if has_keys else "",
+            secret_key=sec_conf.value if has_keys else "",
+            dry_run=dry_run if has_keys else True,
+        )
+
+        top_volume = fetch_trending_tickers(executor)
+        try:
+            latest_news = NewsScraper().fetch_latest_news(limit=5)
+        except Exception:
+            latest_news = []
+
+        ai_cfg = load_user_ai_config(db, user_id)
+        autonomy_cfg = load_user_autonomy_config(db, user_id)
+        mixa = MixaAI()
+
+        report = run_ai_internal_meeting_and_curate(
+            mixa=mixa,
+            db_session=db,
+            user_id=user_id,
+            indodax_executor=executor,
+            top_volume=top_volume,
+            max_active_coins=max_coins,
+            news_list=latest_news,
+            ai_config=ai_cfg,
+            autonomy_cfg=autonomy_cfg,
+        )
+        return {
+            "report": report,
             "snapshot": _build_office_snapshot(db, user_id),
         }
     finally:

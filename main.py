@@ -10,16 +10,18 @@ from dotenv import load_dotenv
 
 from exchange_handler import IndodaxHandler
 from strategy import MovingAverageStrategy, RSIBreakoutStrategy, BollingerBandsStrategy, GridTradingStrategy, compute_rsi
-from database import init_db, BotState, TradeHistory, AppConfig, Notification, get_wib_time
+from database import init_db, BotState, TradeHistory, AppConfig, Notification, AgentCycleState, get_wib_time
 from news_scraper import NewsScraper
 from screener import fetch_trending_tickers, run_auto_screener_for_user
 from notifier import TelegramNotifier
 from mixa_ai import MixaAI, load_user_ai_config
 from agent_brain import (
+    coin_specialist_id,
     load_user_autonomy_config,
     check_hard_safety_rails,
     evaluate_news_scout_ai,
     evaluate_coin_committee_ai,
+    evaluate_dca_gatekeeper_ai,
     evaluate_quant_researcher_ai,
     record_post_trade_reflection,
     upsert_agent_state,
@@ -51,6 +53,7 @@ last_committee_times = {}
 last_news_ai_times = {}
 user_news_digests = {}
 last_rail_notif_times = {}
+pending_buy_order_times = {}
 news_ai_lock = threading.Lock()
 latest_news = []
 
@@ -331,21 +334,49 @@ def process_coin_for_user(user_id, symbol_indodax):
                         idr_bal_dca = indodax_executor.get_balance().get('IDR', 0)
                         
                         if idr_bal_dca >= dca_amount or DRY_RUN:
-                            order = indodax_executor.place_buy_order(symbol_indodax, dca_amount)
-                            if order:
-                                msg = f"[{user_id}] 🛒 **DCA / SAFETY ORDER!**\nTarget: {symbol_indodax}\nTahap: #{dca_count+1}\nNominal: Rp {dca_amount:,.0f}"
-                                notifier.send_message(user_id, msg)
-                                state.total_idr_invested = (state.total_idr_invested or 0.0) + dca_amount
-                                state.dca_completed_orders = dca_count + 1
-                                
-                                time.sleep(2)
-                                new_asset_bal = indodax_executor.get_balance().get(koin_utama, 0)
-                                if new_asset_bal > 0:
-                                    new_avg_price = state.total_idr_invested / new_asset_bal
-                                    state.entry_price, state.highest_price_since_buy = new_avg_price, new_avg_price
+                            dca_approved = True
+                            dca_limit_price = None
+                            if autonomy_cfg["ai_autonomous_enabled"]:
+                                dca_gate = evaluate_dca_gatekeeper_ai(
+                                    mixa,
+                                    db_session,
+                                    user_id,
+                                    symbol_indodax,
+                                    df,
+                                    state,
+                                    current_price_idr,
+                                    pnl_pct,
+                                    rsi_val,
+                                    dca_count,
+                                    dca_amount,
+                                    news_digest,
+                                    user_ai_config,
+                                )
+                                dca_approved = bool(dca_gate.get("approve", True))
+                                dca_limit_price = dca_gate.get("target_dca_price")
+                                if not dca_approved:
+                                    logging.warning(
+                                        f"[{user_id}] [{symbol_indodax}] DCA #{dca_count+1} DIVETO AI: {dca_gate.get('reason')}"
+                                    )
+                            if dca_approved:
+                                order = indodax_executor.place_buy_order(
+                                    symbol_indodax, dca_amount, limit_price=dca_limit_price
+                                )
+                                if order:
+                                    msg = f"[{user_id}] 🛒 **DCA / SAFETY ORDER!**\nTarget: {symbol_indodax}\nTahap: #{dca_count+1}\nNominal: Rp {dca_amount:,.0f}"
+                                    notifier.send_message(user_id, msg)
+                                    state.total_idr_invested = (state.total_idr_invested or 0.0) + dca_amount
+                                    state.dca_completed_orders = dca_count + 1
                                     
-                                db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action=f"BUY (DCA {dca_count+1})", price=current_price_idr, nominal=f"Rp {dca_amount:,.0f}"))
-                                db_session.commit()
+                                    time.sleep(2)
+                                    new_asset_bal = indodax_executor.get_balance().get(koin_utama, 0)
+                                    if new_asset_bal > 0:
+                                        new_avg_price = state.total_idr_invested / new_asset_bal
+                                        state.entry_price, state.highest_price_since_buy = new_avg_price, new_avg_price
+                                        
+                                    dca_exec_p = float(order.get("executed_limit_price") or current_price_idr) if isinstance(order, dict) else current_price_idr
+                                    db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action=f"BUY (DCA {dca_count+1})", price=dca_exec_p, nominal=f"Rp {dca_amount:,.0f}"))
+                                    db_session.commit()
             
             # Trailing Stop Loss (Hanya aktif setelah profit puncak melewati threshold aktivasi)
             if signal != "SELL" and getattr(state, 'use_trailing_stop', 0):
@@ -388,6 +419,7 @@ def process_coin_for_user(user_id, symbol_indodax):
 
         # ==== MULTI-AGENT AI COMMITTEE & FUND MANAGER GATEKEEPER ====
         effective_buy_amount = coin_buy_amount
+        committee = None
         if autonomy_cfg["ai_autonomous_enabled"]:
             committee_due = (time.time() - last_committee_times.get(mem_key, 0.0)) >= 1800
             should_consult_committee = (
@@ -476,19 +508,49 @@ def process_coin_for_user(user_id, symbol_indodax):
                 state.entry_price, state.highest_price_since_buy, state.last_buy_time, state.total_idr_invested, state.dca_completed_orders = 0.0, 0.0, 0.0, 0.0, 0
                 db_session.commit()
 
+        # Batalkan Limit Order BUY yang belum terisi jika kedaluwarsa (>=30 menit) atau sinyal berubah SELL
+        if (state.entry_price or 0.0) == 0.0 and estimated_value_idr < 10000 and mem_key in pending_buy_order_times:
+            if (time.time() - pending_buy_order_times[mem_key] >= 1800) or signal == "SELL":
+                indodax_executor.cancel_all_open_orders(symbol_indodax)
+                pending_buy_order_times.pop(mem_key, None)
+
         if signal == "BUY" and last_signals[mem_key] != "BUY":
             if idr_bal >= effective_buy_amount or DRY_RUN:
+                target_buy_price = float((committee or {}).get("target_buy_price") or 0.0)
+                if target_buy_price <= 0:
+                    spec_row = db_session.query(AgentCycleState).filter_by(
+                        user_id=user_id, agent_id=coin_specialist_id(symbol_indodax)
+                    ).first()
+                    if spec_row and spec_row.details_json:
+                        try:
+                            det = json.loads(spec_row.details_json)
+                            target_buy_price = float(det.get("target_buy_price") or 0.0)
+                        except Exception:
+                            target_buy_price = 0.0
+
                 indodax_executor.cancel_all_open_orders(symbol_indodax)
                 time.sleep(1)
-                if indodax_executor.place_buy_order(symbol_indodax, effective_buy_amount):
-                    notifier.send_message(user_id, f"[{user_id}] 🟢 **SINYAL BELI!**\nTarget: {symbol_indodax}\nNominal: Rp {effective_buy_amount:,.0f}")
+                buy_order = indodax_executor.place_buy_order(
+                    symbol_indodax,
+                    effective_buy_amount,
+                    limit_price=target_buy_price if target_buy_price > 0 else None,
+                )
+                if buy_order:
+                    exec_price = float(buy_order.get("executed_limit_price") or 0.0) if isinstance(buy_order, dict) else 0.0
+                    if exec_price <= 0:
+                        exec_price = current_price_idr
+                    pending_buy_order_times[mem_key] = time.time()
+                    notifier.send_message(
+                        user_id,
+                        f"[{user_id}] 🟢 **SINYAL BELI (SMART LIMIT)!**\nTarget: {symbol_indodax}\nHarga Limit: Rp {exec_price:,.0f}\nNominal: Rp {effective_buy_amount:,.0f}",
+                    )
                     last_signals[mem_key] = "BUY"
-                    state.entry_price = current_price_idr
-                    state.highest_price_since_buy = current_price_idr
+                    state.entry_price = exec_price
+                    state.highest_price_since_buy = exec_price
                     state.last_buy_time = time.time()
                     state.total_idr_invested = effective_buy_amount
                     state.dca_completed_orders = 0
-                    db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="BUY", price=current_price_idr, nominal=f"Rp {effective_buy_amount:,.0f}"))
+                    db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="BUY", price=exec_price, nominal=f"Rp {effective_buy_amount:,.0f}"))
             else:
                 last_signals[mem_key] = "BUY" # Bungkam agar tidak spam API
                 
@@ -597,19 +659,28 @@ def main():
                 last_news_time = current_time
                 
             if current_time - last_screener_time > 3600:
-                logging.info("--- [GLOBAL SCREENER] Memulai Evaluasi Portofolio Otomatis ---")
+                logging.info("--- [GLOBAL SCREENER & AI CURATOR] Memulai Evaluasi Portofolio Otomatis ---")
                 top_volume = fetch_trending_tickers(dummy_executor)
                 if top_volume:
                     db_sess = Session()
                     try:
                         from database import User, get_wib_time
                         now = get_wib_time()
-                        screener_configs = db_sess.query(AppConfig).filter_by(key="AUTO_SCREENER_ENABLED", value="True").all()
-                        for conf in screener_configs:
-                            user_id = conf.user_id
+                        # Kumpulkan seluruh user yang mengaktifkan Auto-Screener atau AI Portfolio Manager
+                        api_key_rows = db_sess.query(AppConfig).filter_by(key="INDODAX_API_KEY").all()
+                        screener_rows = db_sess.query(AppConfig).filter_by(key="AUTO_SCREENER_ENABLED", value="True").all()
+                        candidate_uids = {r.user_id for r in api_key_rows if (r.value or "").strip()} | {r.user_id for r in screener_rows}
+                        for user_id in candidate_uids:
+                            auto_sc_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="AUTO_SCREENER_ENABLED").first()
+                            auto_sc_on = bool(auto_sc_conf and (auto_sc_conf.value or "").strip().lower() in ("true", "1"))
+                            autonomy_cfg = load_user_autonomy_config(db_sess, user_id)
+                            ai_curate_on = autonomy_cfg["ai_autonomous_enabled"] and autonomy_cfg["ai_portfolio_manager_enabled"]
+                            if not (auto_sc_on or ai_curate_on):
+                                continue
+
                             max_c_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="MAX_ACTIVE_COINS").first()
-                            max_coins = int(max_c_conf.value) if max_c_conf else 5
-                            
+                            max_coins = int(max_c_conf.value) if max_c_conf and max_c_conf.value else 5
+
                             has_access = False
                             if user_id == "admin@mixa.ai":
                                 has_access = True
@@ -618,13 +689,21 @@ def main():
                                 if user_db:
                                     if user_db.subscription_ends_at and user_db.subscription_ends_at > now: has_access = True
                                     elif user_db.trial_ends_at and user_db.trial_ends_at > now: has_access = True
-                                    
+
                             if has_access:
                                 api_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
                                 sec_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
                                 if api_conf and sec_conf and api_conf.value and sec_conf.value:
                                     user_executor = IndodaxHandler(api_key=api_conf.value, secret_key=sec_conf.value, dry_run=DRY_RUN)
-                                    run_auto_screener_for_user(user_id, user_executor, db_sess, top_volume, max_coins)
+                                    run_auto_screener_for_user(
+                                        user_id,
+                                        user_executor,
+                                        db_sess,
+                                        top_volume,
+                                        max_coins,
+                                        mixa=mixa,
+                                        latest_news=latest_news,
+                                    )
                     except Exception as e:
                         logging.error(f"Screener Error: {e}")
                     finally:

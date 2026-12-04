@@ -7,11 +7,13 @@ from database import (
     AgentMemory,
     AppConfig,
     BotState,
+    Notification,
     OfficeDecisionLog,
     TradeHistory,
     get_wib_time,
 )
 from mixa_ai import _strip_json_wrappers
+from strategy import compute_rsi
 
 VALID_STRATEGIES = {
     "MA Crossover",
@@ -36,6 +38,9 @@ def load_user_autonomy_config(db_session, user_id: str) -> dict:
     raw_auto = kv.get("AI_AUTONOMOUS_ENABLED", "True").lower()
     ai_autonomous_enabled = raw_auto in ("true", "1", "yes", "t")
 
+    raw_pm = kv.get("AI_PORTFOLIO_MANAGER_ENABLED", "True").lower()
+    ai_portfolio_manager_enabled = raw_pm in ("true", "1", "yes", "t")
+
     try:
         daily_max_loss = float(kv.get("DAILY_MAX_LOSS_PCT", "3.0") or 3.0)
     except (TypeError, ValueError):
@@ -50,9 +55,39 @@ def load_user_autonomy_config(db_session, user_id: str) -> dict:
 
     return {
         "ai_autonomous_enabled": ai_autonomous_enabled,
+        "ai_portfolio_manager_enabled": ai_portfolio_manager_enabled,
         "daily_max_loss_pct": daily_max_loss,
         "ai_min_confidence": ai_min_conf,
     }
+
+
+def _load_agent_details(db_session, user_id: str, agent_id: str) -> dict:
+    """Membaca details_json yang sudah ada agar merge tidak menimpa field penting."""
+    row = db_session.query(AgentCycleState).filter_by(user_id=user_id, agent_id=agent_id).first()
+    if not row or not row.details_json:
+        return {}
+    try:
+        parsed = json.loads(row.details_json)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _clamp_target_buy_price(raw_price, current_price: float) -> float:
+    """Menjaga harga beli target AI dalam rentang aman [-3%, +0.3%] terhadap harga pasar."""
+    if current_price <= 0:
+        try:
+            p = float(raw_price or 0.0)
+            return round(p, 4) if p > 0 else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        val = float(raw_price or 0.0)
+    except (TypeError, ValueError):
+        val = 0.0
+    if val <= 0:
+        val = current_price * 0.998
+    return round(max(current_price * 0.97, min(current_price * 1.003, val)), 4)
 
 
 def upsert_agent_state(
@@ -452,10 +487,13 @@ def evaluate_coin_committee_ai(
     learning_ctx = build_db_learning_context(db_session, user_id, symbol)
     min_conf = int(autonomy_cfg.get("ai_min_confidence", 60))
 
+    default_target_buy = _clamp_target_buy_price(current_price * 0.998, current_price)
     fallback = {
         "used_ai": False,
         "specialist_action": candidate_signal,
         "specialist_headline": f"{symbol} @ Rp {current_price:,.0f} | Strategi {state.strategy} -> {candidate_signal}",
+        "target_buy_price": default_target_buy,
+        "target_buy_reason": "Estimasi support mikro 0.2% di bawah pasar.",
         "strategist_headline": getattr(state, "mixa_insight", None) or f"Memantau {symbol} (RSI {rsi_val:.1f})",
         "risk_verdict": "SAFE",
         "risk_headline": f"Whale ratio {whale_ratio:.2f}x | Daily PnL {learning_ctx['daily_realized_pnl_pct']:+.2f}%",
@@ -497,11 +535,14 @@ ATURAN KETAT:
 3. Jika sinyal kandidat adalah "BUY" tetapi histori DB menunjukkan loss beruntun / win rate buruk / tembok jual tinggi / berita bearish berat, AI Fund Manager wajib mem-VETO ("fund_manager_decision": "VETO", "final_signal": "HOLD").
 4. Atur "position_size_mult" antara 0.5 (ketat/berisiko) hingga 1.25 (sangat yakin & histori kuat).
 5. Nilai minimum keyakinan agar BUY boleh disetujui user ini adalah {min_conf}%.
+6. Tentukan "target_buy_price" (harga limit order BUY optimal dalam Rupiah, rentang aman -3% s/d +0.3% dari harga saat ini) beserta "target_buy_reason".
 
 BALAS HANYA JSON VALID TANPA MARKDOWN:
 {{
   "specialist_action": "BUY",
   "specialist_headline": "Ringkasan teknikal {symbol} max 1 kalimat.",
+  "target_buy_price": {default_target_buy:.2f},
+  "target_buy_reason": "Alasan level harga limit beli max 1 kalimat.",
   "strategist_headline": "Pandangan tren & struktur harga {symbol} max 2 kalimat.",
   "risk_verdict": "SAFE",
   "risk_headline": "Evaluasi risiko/histori/orderbook {symbol} max 1 kalimat.",
@@ -542,6 +583,8 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
 
         conf = max(0, min(100, int(parsed.get("confidence", 65))))
         mult = max(0.5, min(1.25, float(parsed.get("position_size_mult", 1.0))))
+        target_buy_price = _clamp_target_buy_price(parsed.get("target_buy_price"), current_price)
+        target_buy_reason = str(parsed.get("target_buy_reason") or fallback["target_buy_reason"]).strip()
 
         # Penegakan aturan posisi & confidence minimum
         if not has_pos and final_sig == "SELL":
@@ -565,6 +608,8 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             "used_ai": True,
             "specialist_action": spec_act,
             "specialist_headline": str(parsed.get("specialist_headline") or fallback["specialist_headline"]).strip(),
+            "target_buy_price": target_buy_price,
+            "target_buy_reason": target_buy_reason,
             "strategist_headline": str(parsed.get("strategist_headline") or fallback["strategist_headline"]).strip(),
             "risk_verdict": risk_verdict,
             "risk_headline": str(parsed.get("risk_headline") or fallback["risk_headline"]).strip(),
@@ -575,6 +620,15 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             "fund_manager_headline": (str(parsed.get("fund_manager_headline") or fallback["fund_manager_headline"]).strip() + lesson_suffix),
             "lesson_applied": str(parsed.get("lesson_applied") or "").strip(),
         }
+
+        prev_spec_details = _load_agent_details(db_session, user_id, spec_id)
+        prev_spec_details.update({
+            "strategy": state.strategy,
+            "rsi": round(rsi_val, 2),
+            "win_rate": learning_ctx["coin_win_rate"],
+            "target_buy_price": target_buy_price,
+            "target_buy_reason": target_buy_reason,
+        })
 
         upsert_agent_state(
             db_session,
@@ -587,7 +641,7 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             confidence=conf,
             position_size_mult=result["position_size_mult"],
             headline=result["specialist_headline"],
-            details={"strategy": state.strategy, "rsi": round(rsi_val, 2), "win_rate": learning_ctx["coin_win_rate"]},
+            details=prev_spec_details,
             commit=False,
         )
         upsert_agent_state(
@@ -616,6 +670,11 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             headline=result["risk_headline"],
             commit=False,
         )
+        prev_fm_details = _load_agent_details(db_session, user_id, "fund_manager")
+        prev_fm_details.update({
+            "lesson_applied": result["lesson_applied"],
+            "daily_pnl": learning_ctx["daily_realized_pnl_pct"],
+        })
         upsert_agent_state(
             db_session,
             user_id=user_id,
@@ -627,7 +686,7 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             confidence=conf,
             position_size_mult=result["position_size_mult"],
             headline=result["fund_manager_headline"],
-            details={"lesson_applied": result["lesson_applied"], "daily_pnl": learning_ctx["daily_realized_pnl_pct"]},
+            details=prev_fm_details,
             commit=False,
         )
 
@@ -883,3 +942,625 @@ BALAS HANYA TEKS SINGKAT 1-2 KALIMAT TANPA MARKDOWN.
     )
     db_session.commit()
     return lesson
+
+
+def evaluate_dca_gatekeeper_ai(
+    mixa,
+    db_session,
+    user_id: str,
+    symbol: str,
+    df,
+    state,
+    current_price: float,
+    pnl_pct: float,
+    rsi_val: float,
+    dca_count: int,
+    dca_amount: float,
+    news_digest: Optional[dict],
+    ai_config: dict,
+) -> dict:
+    """Risk Officer AI & AI Fund Manager menilai apakah DCA aman atau menangkap pisau jatuh."""
+    default_limit = _clamp_target_buy_price(current_price * 0.998, current_price)
+    fallback = {
+        "approve": True,
+        "target_dca_price": default_limit,
+        "reason": "Mode fallback DCA aktif.",
+        "used_ai": False,
+    }
+
+    learning_ctx = build_db_learning_context(db_session, user_id, symbol)
+    recent_closed = df.iloc[-7:-1] if len(df) >= 7 else df.tail(6)
+    cols = [c for c in ["timestamp", "open", "high", "low", "close", "volume"] if c in recent_closed.columns]
+    chart_str = recent_closed[cols].to_string(index=False) if not recent_closed.empty else "N/A"
+    news_info = news_digest or {"sentiment": "NEUTRAL", "score": 0, "headline": "Netral"}
+
+    prompt = f"""
+Anda adalah Risk Officer AI & AI Fund Manager di MIXA Trading Desk.
+Koin {symbol} sedang mengalami penurunan {pnl_pct:.2f}% dan memicu kandidat Safety Order DCA #{dca_count + 1} senilai Rp {dca_amount:,.0f}.
+Evaluasi apakah DCA ini layak dieksekusi (harga menunjukkan tanda support/stabilisasi) ATAU wajib di-VETO (jatuh bebas / pisau jatuh / FUD berat).
+
+DATA KONDISI {symbol}:
+- Harga Saat Ini: Rp {current_price:,.0f}
+- RSI-14 (Candle Close): {rsi_val:.2f}
+- Sentimen Berita: {news_info.get('sentiment')} ({news_info.get('score')}) - {news_info.get('headline')}
+
+6 CANDLE CLOSE TERAKHIR:
+{chart_str}
+
+{learning_ctx['prompt_block']}
+
+BALAS HANYA JSON VALID TANPA MARKDOWN:
+{{
+  "approve": true,
+  "target_dca_price": {default_limit:.2f},
+  "reason": "Alasan persetujuan atau veto DCA maksimal 1 kalimat."
+}}
+"""
+    try:
+        raw = mixa._call_llm(
+            prompt,
+            model_name=ai_config.get("model", "gemini-2.5-flash"),
+            ai_config=ai_config,
+            timeout=18,
+            max_retries=1,
+        )
+        parsed = json.loads(_strip_json_wrappers(raw))
+        approve = bool(parsed.get("approve", True))
+        target_dca_price = _clamp_target_buy_price(parsed.get("target_dca_price"), current_price)
+        reason = str(parsed.get("reason") or fallback["reason"]).strip()
+
+        upsert_agent_state(
+            db_session,
+            user_id=user_id,
+            agent_id="risk_officer",
+            symbol=symbol,
+            role="Risk Officer AI",
+            state="executing" if approve else "alert",
+            action="DCA_OK" if approve else "DCA_VETO",
+            confidence=75 if approve else 85,
+            position_size_mult=1.0,
+            headline=f"[DCA #{dca_count + 1} {symbol}] {reason}",
+            commit=False,
+        )
+        prev_fm = _load_agent_details(db_session, user_id, "fund_manager")
+        upsert_agent_state(
+            db_session,
+            user_id=user_id,
+            agent_id="fund_manager",
+            symbol=symbol,
+            role="AI Fund Manager",
+            state="executing" if approve else "alert",
+            action="DCA_APPROVE" if approve else "DCA_VETO",
+            confidence=75 if approve else 85,
+            position_size_mult=1.0,
+            headline=f"[DCA #{dca_count + 1} {symbol}] {reason}",
+            details=prev_fm or None,
+            commit=False,
+        )
+        db_session.add(
+            OfficeDecisionLog(
+                user_id=user_id,
+                symbol=symbol,
+                role="AI Fund Manager",
+                action_type="ai_dca_gatekeeper",
+                summary=f"[DCA #{dca_count + 1}] {reason}",
+                status="auto_approved" if approve else "auto_vetoed",
+            )
+        )
+        if not approve:
+            db_session.add(
+                AgentMemory(
+                    user_id=user_id,
+                    symbol=symbol,
+                    agent_role="risk_officer",
+                    memory_type="decision_outcome",
+                    outcome="VETO",
+                    strategy=getattr(state, "strategy", None),
+                    lesson=f"Veto DCA #{dca_count + 1} pada {symbol}: {reason}",
+                )
+            )
+        db_session.commit()
+        return {
+            "approve": approve,
+            "target_dca_price": target_dca_price,
+            "reason": reason,
+            "used_ai": True,
+        }
+    except Exception as e:
+        logging.warning(f"DCA Gatekeeper fallback untuk {symbol}: {e}")
+        return fallback
+
+
+def run_ai_internal_meeting_and_curate(
+    mixa,
+    db_session,
+    user_id: str,
+    indodax_executor,
+    top_volume: list,
+    max_active_coins: int,
+    news_list: list,
+    ai_config: dict,
+    autonomy_cfg: dict,
+) -> dict:
+    """
+    Rapat Internal Riset & Kurasi Portofolio oleh seluruh karakter AI:
+    1. Kumpulkan riset pasar Indodax, status saldo/posisi DB, & histori win rate.
+    2. Gelar rapat konsensus AI: tentukan koin tambah, ubah konfigurasi, nonaktifkan, atau hapus,
+       beserta target harga beli & pengaturan Bot Management otomatis + Usulan War Room.
+    3. Eksekusi aman dengan hard guard (dilarang sentuh koin yg pegang posisi / open order).
+    """
+    balances = indodax_executor.get_balance() or {}
+    idr_balance = float(balances.get("IDR", 0.0) or 0.0)
+    all_states = db_session.query(BotState).filter_by(user_id=user_id).all()
+    existing_map = {s.symbol: s for s in all_states}
+
+    price_lookup = {}
+    for mk in top_volume or []:
+        sym_m = mk.get("symbol")
+        if sym_m and mk.get("price"):
+            price_lookup[sym_m] = float(mk.get("price") or 0.0)
+
+    protected_symbols = set()
+    existing_dossiers = []
+    for st in all_states:
+        base = st.symbol.split("/")[0]
+        asset_bal = float(balances.get(base, 0.0) or 0.0)
+        cur_p = float(st.current_price or price_lookup.get(st.symbol) or 0.0)
+        if cur_p <= 0:
+            cur_p = float(indodax_executor.get_current_price(st.symbol) or 0.0)
+        if cur_p > 0:
+            price_lookup[st.symbol] = cur_p
+
+        val_idr = asset_bal * cur_p
+        has_open_ord = bool(indodax_executor.has_open_orders(st.symbol))
+        has_pos = (float(st.entry_price or 0.0) > 0.0) or (val_idr >= 10000.0)
+        is_protected = has_pos or has_open_ord
+        if is_protected:
+            protected_symbols.add(st.symbol)
+
+        c_ctx = build_db_learning_context(db_session, user_id, st.symbol)
+        existing_dossiers.append({
+            "symbol": st.symbol,
+            "is_active": bool(st.is_active == 1),
+            "is_protected_holding": is_protected,
+            "price": cur_p,
+            "strategy": st.strategy,
+            "tp_pct": st.take_profit_pct,
+            "sl_pct": st.stop_loss_pct,
+            "buy_amount": st.buy_amount,
+            "win_rate": c_ctx["coin_win_rate"],
+            "trades": c_ctx["coin_trades"],
+            "loss_streak": c_ctx["coin_consecutive_losses"],
+        })
+
+    market_candidates = []
+    rsi_checked = 0
+    for mk in (top_volume or [])[:12]:
+        sym = mk.get("symbol")
+        if not sym:
+            continue
+        p = float(mk.get("price") or price_lookup.get(sym) or 0.0)
+        rsi_est = None
+        if rsi_checked < 5:
+            try:
+                api_sym = sym.replace("/", "")
+                df_cand = indodax_executor.fetch_hidden_ohlcv(api_sym, tf="15", limit=35)
+                if df_cand is not None and not df_cand.empty:
+                    if p <= 0:
+                        p = float(df_cand.iloc[-1]["close"])
+                    rsi_series = compute_rsi(df_cand["close"], period=14)
+                    rsi_est = round(float(rsi_series.iloc[-2] if len(rsi_series) >= 2 else rsi_series.iloc[-1]), 1)
+                rsi_checked += 1
+            except Exception:
+                pass
+        if p <= 0:
+            p = float(indodax_executor.get_current_price(sym) or 0.0)
+        if p > 0:
+            price_lookup[sym] = p
+
+        m_ctx = build_db_learning_context(db_session, user_id, sym)
+        market_candidates.append({
+            "symbol": sym,
+            "price": p,
+            "change_24h": round(float(mk.get("change") or 0.0), 2),
+            "volume_idr": round(float(mk.get("volume") or 0.0), 0),
+            "rsi_15m": rsi_est,
+            "db_win_rate": m_ctx["coin_win_rate"],
+            "db_trades": m_ctx["coin_trades"],
+        })
+
+    news_digest = evaluate_news_scout_ai(mixa, db_session, user_id, news_list or [], ai_config)
+    portfolio_ctx = build_db_learning_context(db_session, user_id, "PORTFOLIO")
+    max_buy_cap = max(25000.0, min(idr_balance * 0.25, 500000.0)) if idr_balance > 0 else 100000.0
+
+    prompt = f"""
+Anda adalah Rapat Komite Riset & Manajemen Portofolio Internal MIXA Trading Office.
+Seluruh karakter hadir membawa riset masing-masing dan mengambil keputusan final portofolio Bot Management:
+- News Scout AI: membawa sentimen berita ({news_digest.get('sentiment')} skor {news_digest.get('score')}: {news_digest.get('headline')}) & kandidat trending pasar Indodax.
+- Quant Researcher AI: menentukan strategi optimal (MA Crossover, RSI Breakout, Bollinger Bands, Grid Trading, atau Gemini AI), TP/SL realistis (TP >= 2.5% agar menang fee Indodax), dan Macro Trend 4H.
+- Risk Officer AI: menilai mana koin yang lesu sementara (NONAKTIFKAN), mana yang buruk/berbahaya (HAPUS permanen), mengaktifkan Trailing Stop / Whale Radar / DCA secara tepat, serta melarang penyentuhan koin yang sedang HOLD posisi.
+- Per-Coin Execution Specialists: menetapkan target harga beli optimal ("target_buy_price" dalam Rupiah, rentang -3% s/d +0.3% dari harga saat ini).
+- AI Fund Manager: pemimpin rapat yang menetapkan kuota maksimal {max_active_coins} koin aktif, porsi modal buy_amount (Rp 15.000 - Rp {max_buy_cap:,.0f}), notulen rapat, serta Usulan War Room berbasis AI.
+
+KONDISI SALDO & HISTORI PORTOFOLIO DB:
+- Saldo IDR Tersedia: Rp {idr_balance:,.0f}
+- Maksimal Koin Aktif Diizinkan: {max_active_coins}
+- {portfolio_ctx['prompt_block']}
+
+KOIN SAAT INI DI BOT MANAGEMENT:
+{json.dumps(existing_dossiers, ensure_ascii=False)}
+
+KANDIDAT MARKET INDODAX TERATAS:
+{json.dumps(market_candidates, ensure_ascii=False)}
+
+ATURAN WAJIB:
+1. Koin dengan "is_protected_holding": true DILARANG dimasukkan ke deactivate_coins atau delete_coins!
+2. Klasifikasikan dengan tegas:
+   - Koin BAGUS -> add_coins (jika belum ada/masih nonaktif) atau reconfigure_coins (optimalkan parameter Bot Management-nya).
+   - Koin TENGAH-TENGAH / konsolidasi / kurang momentum sementara -> deactivate_coins (nonaktifkan sementara).
+   - Koin BURUK / histori rugi kronis / tidak prospektif -> delete_coins (hapus permanen).
+3. Setiap koin di add_coins dan reconfigure_coins wajib menyertakan:
+   strategy, buy_amount, take_profit_pct, stop_loss_pct, target_buy_price, target_buy_reason, use_trailing_stop, trailing_stop_pct, use_dca, dca_max_orders, dca_step_pct, use_macro_trend, use_whale_radar, use_trailing_buy, trailing_buy_pct, use_autotune, reason.
+
+BALAS HANYA JSON VALID TANPA MARKDOWN:
+{{
+  "meeting_minutes": "Ringkasan hasil riset & kesepakatan rapat internal 2-3 kalimat dalam Bahasa Indonesia.",
+  "news_brief": "Temuan utama News Scout AI max 1 kalimat.",
+  "quant_brief": "Rekomendasi strategi Quant Researcher AI max 1 kalimat.",
+  "risk_brief": "Catatan mitigasi Risk Officer AI max 1 kalimat.",
+  "add_coins": [],
+  "reconfigure_coins": [],
+  "deactivate_coins": [],
+  "delete_coins": [],
+  "war_room_recommendations": [
+    {{
+      "symbol": "BTC/IDR",
+      "role": "Quant Researcher AI",
+      "action_type": "apply_ai_config",
+      "severity": "medium",
+      "title": "Judul singkat usulan AI",
+      "summary": "Penjelasan riset mengapa tindakan ini disarankan.",
+      "params": {{"strategy": "MA Crossover", "take_profit_pct": 5.0, "stop_loss_pct": 3.0}}
+    }}
+  ]
+}}
+"""
+
+    report = {
+        "used_ai": False,
+        "meeting_minutes": "Rapat internal mode fallback: parameter dan daftar koin dipertahankan aman.",
+        "news_brief": news_digest.get("headline", ""),
+        "quant_brief": "Menunggu siklus evaluasi Quant Researcher AI.",
+        "risk_brief": "Koin dengan saldo atau posisi aktif dilindungi penuh.",
+        "added": [],
+        "reconfigured": [],
+        "deactivated": [],
+        "deleted": [],
+        "skipped_by_safety": [],
+        "war_room_recommendations": [],
+    }
+
+    try:
+        raw = mixa._call_llm(
+            prompt,
+            model_name=ai_config.get("model", "gemini-2.5-flash"),
+            ai_config=ai_config,
+            timeout=28,
+            max_retries=1,
+        )
+        parsed = json.loads(_strip_json_wrappers(raw))
+        report["used_ai"] = True
+        report["meeting_minutes"] = str(parsed.get("meeting_minutes") or report["meeting_minutes"]).strip()
+        report["news_brief"] = str(parsed.get("news_brief") or report["news_brief"]).strip()
+        report["quant_brief"] = str(parsed.get("quant_brief") or report["quant_brief"]).strip()
+        report["risk_brief"] = str(parsed.get("risk_brief") or report["risk_brief"]).strip()
+    except Exception as e:
+        logging.warning(f"[{user_id}] Rapat Riset AI fallback: {e}")
+        return report
+
+    def _norm_sym(s: str) -> str:
+        val = (s or "").strip().upper()
+        if not val:
+            return ""
+        if "/" not in val:
+            val = f"{val}/IDR"
+        return val
+
+    def _sanitize_coin_params(item: dict, sym: str) -> dict:
+        strat = str(item.get("strategy") or "MA Crossover").strip()
+        if strat not in VALID_STRATEGIES:
+            strat = "MA Crossover"
+        cur_p = float(price_lookup.get(sym) or 0.0)
+        if cur_p <= 0:
+            cur_p = float(indodax_executor.get_current_price(sym) or 0.0)
+        target_p = _clamp_target_buy_price(item.get("target_buy_price"), cur_p)
+        return {
+            "strategy": strat,
+            "buy_amount": round(max(15000.0, min(max_buy_cap, float(item.get("buy_amount") or 20000.0))), 0),
+            "take_profit_pct": round(max(2.5, min(15.0, float(item.get("take_profit_pct") or 5.0))), 2),
+            "stop_loss_pct": round(max(2.0, min(8.0, float(item.get("stop_loss_pct") or 3.0))), 2),
+            "use_trailing_stop": 1 if item.get("use_trailing_stop", True) else 0,
+            "trailing_stop_pct": round(max(1.5, min(5.0, float(item.get("trailing_stop_pct") or 2.0))), 2),
+            "use_dca": 1 if item.get("use_dca", False) else 0,
+            "dca_max_orders": max(1, min(5, int(item.get("dca_max_orders") or 3))),
+            "dca_step_pct": round(max(2.0, min(8.0, float(item.get("dca_step_pct") or 3.0))), 2),
+            "use_macro_trend": 1 if item.get("use_macro_trend", True) else 0,
+            "use_whale_radar": 1 if item.get("use_whale_radar", True) else 0,
+            "use_trailing_buy": 1 if item.get("use_trailing_buy", False) else 0,
+            "trailing_buy_pct": round(max(0.5, min(3.0, float(item.get("trailing_buy_pct") or 1.0))), 2),
+            "use_autotune": 1 if item.get("use_autotune", True) else 0,
+            "target_buy_price": target_p,
+            "target_buy_reason": str(item.get("target_buy_reason") or item.get("reason") or "Rekomendasi hasil riset AI.").strip(),
+            "reason": str(item.get("reason") or "Keputusan rapat internal AI.").strip(),
+        }
+
+    # 1. DEACTIVATE (Nonaktifkan sementara koin tengah-tengah)
+    for item in (parsed.get("deactivate_coins") or []):
+        sym = _norm_sym(item.get("symbol") if isinstance(item, dict) else str(item))
+        reason = item.get("reason", "Lesu sementara") if isinstance(item, dict) else "Lesu sementara"
+        if not sym or sym not in existing_map:
+            continue
+        if sym in protected_symbols:
+            report["skipped_by_safety"].append({"symbol": sym, "action": "deactivate", "reason": "Masih memiliki saldo/posisi atau open order."})
+            continue
+        st = existing_map[sym]
+        if st.is_active == 1:
+            st.is_active = 0
+            report["deactivated"].append({"symbol": sym, "reason": reason})
+
+    # 2. DELETE (Hapus koin buruk)
+    for item in (parsed.get("delete_coins") or []):
+        sym = _norm_sym(item.get("symbol") if isinstance(item, dict) else str(item))
+        reason = item.get("reason", "Kinerja buruk / tidak prospektif") if isinstance(item, dict) else "Kinerja buruk"
+        if not sym or sym not in existing_map:
+            continue
+        if sym in protected_symbols:
+            report["skipped_by_safety"].append({"symbol": sym, "action": "delete", "reason": "Masih memiliki saldo/posisi atau open order."})
+            continue
+        st = existing_map.pop(sym)
+        db_session.delete(st)
+        old_spec = db_session.query(AgentCycleState).filter_by(user_id=user_id, agent_id=coin_specialist_id(sym)).first()
+        if old_spec:
+            db_session.delete(old_spec)
+        report["deleted"].append({"symbol": sym, "reason": reason})
+
+    # 3. RECONFIGURE (Atur Bot Management koin aktif)
+    configured_for_spec = []
+    for item in (parsed.get("reconfigure_coins") or []):
+        if not isinstance(item, dict):
+            continue
+        sym = _norm_sym(item.get("symbol"))
+        if not sym or sym not in existing_map:
+            continue
+        st = existing_map[sym]
+        params = _sanitize_coin_params(item, sym)
+        if sym in protected_symbols:
+            # Hanya izinkan pengaktifan proteksi risiko saat sedang pegang posisi
+            if params["use_trailing_stop"]:
+                st.use_trailing_stop = 1
+            if params["use_whale_radar"]:
+                st.use_whale_radar = 1
+            report["reconfigured"].append({
+                "symbol": sym,
+                "strategy": st.strategy,
+                "target_buy_price": params["target_buy_price"],
+                "note": "Sedang pegang posisi: hanya proteksi risiko diperbarui (parameter inti aman).",
+            })
+        else:
+            st.strategy = params["strategy"]
+            st.buy_amount = params["buy_amount"]
+            st.take_profit_pct = params["take_profit_pct"]
+            st.stop_loss_pct = params["stop_loss_pct"]
+            st.use_trailing_stop = params["use_trailing_stop"]
+            st.trailing_stop_pct = params["trailing_stop_pct"]
+            st.use_dca = params["use_dca"]
+            st.dca_max_orders = params["dca_max_orders"]
+            st.dca_step_pct = params["dca_step_pct"]
+            st.use_macro_trend = params["use_macro_trend"]
+            st.use_whale_radar = params["use_whale_radar"]
+            st.use_trailing_buy = params["use_trailing_buy"]
+            st.trailing_buy_pct = params["trailing_buy_pct"]
+            st.use_autotune = params["use_autotune"]
+            report["reconfigured"].append({
+                "symbol": sym,
+                "strategy": params["strategy"],
+                "tp_pct": params["take_profit_pct"],
+                "sl_pct": params["stop_loss_pct"],
+                "buy_amount": params["buy_amount"],
+                "target_buy_price": params["target_buy_price"],
+                "reason": params["reason"],
+            })
+        configured_for_spec.append((sym, params))
+
+    # 4. ADD (Tambah / aktifkan koin bagus hingga batas kuota)
+    active_count = sum(1 for st in existing_map.values() if st.is_active == 1)
+    for item in (parsed.get("add_coins") or []):
+        if not isinstance(item, dict):
+            continue
+        sym = _norm_sym(item.get("symbol"))
+        if not sym:
+            continue
+        params = _sanitize_coin_params(item, sym)
+        st = existing_map.get(sym)
+        if st:
+            if st.is_active == 1:
+                continue
+            if active_count >= max_active_coins:
+                break
+            st.is_active = 1
+            st.signal = "HOLD"
+            st.entry_price = 0.0
+        else:
+            if active_count >= max_active_coins:
+                break
+            st = BotState(user_id=user_id, symbol=sym, is_active=1, signal="HOLD", mode="AUTO")
+            db_session.add(st)
+            existing_map[sym] = st
+
+        st.strategy = params["strategy"]
+        st.buy_amount = params["buy_amount"]
+        st.take_profit_pct = params["take_profit_pct"]
+        st.stop_loss_pct = params["stop_loss_pct"]
+        st.use_trailing_stop = params["use_trailing_stop"]
+        st.trailing_stop_pct = params["trailing_stop_pct"]
+        st.use_dca = params["use_dca"]
+        st.dca_max_orders = params["dca_max_orders"]
+        st.dca_step_pct = params["dca_step_pct"]
+        st.use_macro_trend = params["use_macro_trend"]
+        st.use_whale_radar = params["use_whale_radar"]
+        st.use_trailing_buy = params["use_trailing_buy"]
+        st.trailing_buy_pct = params["trailing_buy_pct"]
+        st.use_autotune = params["use_autotune"]
+        active_count += 1
+
+        report["added"].append({
+            "symbol": sym,
+            "strategy": params["strategy"],
+            "buy_amount": params["buy_amount"],
+            "target_buy_price": params["target_buy_price"],
+            "reason": params["reason"],
+        })
+        configured_for_spec.append((sym, params))
+
+    # Sinkronkan target harga beli & konfigurasi ke masing-masing Coin Execution Specialist
+    for sym, params in configured_for_spec:
+        spec_id = coin_specialist_id(sym)
+        prev_details = _load_agent_details(db_session, user_id, spec_id)
+        prev_details.update({
+            "target_buy_price": params["target_buy_price"],
+            "target_buy_reason": params["target_buy_reason"],
+            "auto_configured": True,
+            "strategy": params["strategy"],
+        })
+        upsert_agent_state(
+            db_session,
+            user_id=user_id,
+            agent_id=spec_id,
+            symbol=sym,
+            role=f"Coin Execution Specialist ({sym})",
+            state="briefing",
+            action="CURATED",
+            confidence=78,
+            position_size_mult=1.0,
+            headline=f"Target Beli AI Rp {params['target_buy_price']:,.0f} | {params['strategy']} ({params['take_profit_pct']}%/{params['stop_loss_pct']}%)",
+            details=prev_details,
+            commit=False,
+        )
+
+    # Susun War Room AI Recommendations
+    ai_recs = []
+    for idx, rec in enumerate((parsed.get("war_room_recommendations") or [])[:5]):
+        if not isinstance(rec, dict):
+            continue
+        r_sym = _norm_sym(rec.get("symbol") or "PORTFOLIO")
+        r_role = str(rec.get("role") or "AI Fund Manager").strip()
+        r_action = str(rec.get("action_type") or "apply_ai_config").strip()
+        r_sev = str(rec.get("severity") or "medium").lower()
+        if r_sev not in ("high", "medium", "low"):
+            r_sev = "medium"
+        ai_recs.append({
+            "id": f"ai-rec-{idx}-{r_sym}",
+            "symbol": r_sym,
+            "role": r_role,
+            "agent_id": "fund_manager",
+            "action_type": r_action,
+            "severity": r_sev,
+            "title": str(rec.get("title") or f"Usulan AI untuk {r_sym}")[:90],
+            "summary": str(rec.get("summary") or report["meeting_minutes"])[:260],
+            "params": rec.get("params") if isinstance(rec.get("params"), dict) else {},
+        })
+    report["war_room_recommendations"] = ai_recs
+
+    meeting_summary = {
+        "timestamp": get_wib_time().isoformat(),
+        "meeting_minutes": report["meeting_minutes"],
+        "news_brief": report["news_brief"],
+        "quant_brief": report["quant_brief"],
+        "risk_brief": report["risk_brief"],
+        "added_count": len(report["added"]),
+        "reconfigured_count": len(report["reconfigured"]),
+        "deactivated_count": len(report["deactivated"]),
+        "deleted_count": len(report["deleted"]),
+        "skipped_count": len(report["skipped_by_safety"]),
+    }
+
+    fm_details = _load_agent_details(db_session, user_id, "fund_manager")
+    fm_details["latest_meeting"] = meeting_summary
+    fm_details["war_room_recommendations"] = ai_recs
+
+    upsert_agent_state(
+        db_session,
+        user_id=user_id,
+        agent_id="fund_manager",
+        symbol="PORTFOLIO",
+        role="AI Fund Manager",
+        state="briefing",
+        action="MEETING_DONE",
+        confidence=82,
+        position_size_mult=1.0,
+        headline=report["meeting_minutes"],
+        details=fm_details,
+        commit=False,
+    )
+    upsert_agent_state(
+        db_session,
+        user_id=user_id,
+        agent_id="quant_researcher",
+        symbol="PORTFOLIO",
+        role="Quant Researcher AI",
+        state="briefing",
+        action="RESEARCH_OK",
+        confidence=80,
+        position_size_mult=1.0,
+        headline=report["quant_brief"],
+        commit=False,
+    )
+    upsert_agent_state(
+        db_session,
+        user_id=user_id,
+        agent_id="risk_officer",
+        symbol="PORTFOLIO",
+        role="Risk Officer AI",
+        state="alert" if report["skipped_by_safety"] else "briefing",
+        action="GUARDED",
+        confidence=85,
+        position_size_mult=1.0,
+        headline=report["risk_brief"],
+        commit=False,
+    )
+
+    db_session.add(
+        OfficeDecisionLog(
+            user_id=user_id,
+            symbol="PORTFOLIO",
+            role="AI Fund Manager",
+            action_type="ai_internal_meeting",
+            summary=(
+                f"[Rapat Riset AI: +{len(report['added'])} | ~{len(report['reconfigured'])} | "
+                f"Off:{len(report['deactivated'])} | Del:{len(report['deleted'])}] {report['meeting_minutes']}"
+            )[:320],
+            status="auto_approved",
+        )
+    )
+    db_session.add(
+        AgentMemory(
+            user_id=user_id,
+            symbol="PORTFOLIO",
+            agent_role="fund_manager",
+            memory_type="decision_outcome",
+            outcome="APPROVED",
+            lesson=report["meeting_minutes"][:360],
+        )
+    )
+    db_session.add(
+        Notification(
+            user_id=user_id,
+            message=(
+                f"[Rapat Riset AI] +{len(report['added'])} tambah, ~{len(report['reconfigured'])} atur, "
+                f"{len(report['deactivated'])} nonaktif, {len(report['deleted'])} hapus. {report['meeting_minutes']}"
+            ),
+            type="info",
+        )
+    )
+    db_session.commit()
+    return report
