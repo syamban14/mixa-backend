@@ -16,6 +16,8 @@ from screener import fetch_trending_tickers, run_auto_screener_for_user
 from notifier import TelegramNotifier
 from mixa_ai import MixaAI, load_user_ai_config
 from agent_brain import (
+    INDODAX_MIN_ORDER_IDR,
+    compute_coin_capital_bounds,
     coin_specialist_id,
     load_user_autonomy_config,
     check_hard_safety_rails,
@@ -455,7 +457,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                                 signal = "HOLD"
                             else:
                                 mult = float(committee.get("position_size_mult", 1.0) or 1.0)
-                                effective_buy_amount = max(10000.0, round(coin_buy_amount * max(0.5, min(1.25, mult)), 0))
+                                effective_buy_amount = max(INDODAX_MIN_ORDER_IDR, round(coin_buy_amount * max(0.5, min(1.25, mult)), 0))
                         elif signal == "SELL" and committee["fund_manager_decision"] == "VETO" and committee["final_signal"] == "HOLD":
                             logging.info(
                                 f"[{user_id}] [{symbol_indodax}] AI FUND MANAGER tahan SELL diskresioner: {committee['fund_manager_headline']}"
@@ -515,7 +517,16 @@ def process_coin_for_user(user_id, symbol_indodax):
                 pending_buy_order_times.pop(mem_key, None)
 
         if signal == "BUY" and last_signals[mem_key] != "BUY":
-            if idr_bal >= effective_buy_amount or DRY_RUN:
+            if not DRY_RUN and idr_bal >= INDODAX_MIN_ORDER_IDR:
+                _min_idr, max_idr, _ = compute_coin_capital_bounds(idr_bal)
+                if effective_buy_amount > max_idr:
+                    adjusted_amt = max(INDODAX_MIN_ORDER_IDR, round(max_idr, 0))
+                    logging.info(
+                        f"[{user_id}] [{symbol_indodax}] [SMALL-BALANCE AUTO-FIT] Menyesuaikan modal Rp {effective_buy_amount:,.0f} -> Rp {adjusted_amt:,.0f} (saldo IDR Rp {idr_bal:,.0f})."
+                    )
+                    effective_buy_amount = adjusted_amt
+
+            if (idr_bal >= effective_buy_amount and effective_buy_amount >= INDODAX_MIN_ORDER_IDR) or DRY_RUN:
                 target_buy_price = float((committee or {}).get("target_buy_price") or 0.0)
                 if target_buy_price <= 0:
                     spec_row = db_session.query(AgentCycleState).filter_by(

@@ -245,6 +245,8 @@ def get_bot_status(user_id: str = Depends(verify_token)):
                 "cooldown_remaining_minutes": cooldown_remaining_minutes,
                 "ai_target_buy_price": float(cyc_det.get("target_buy_price") or 0.0),
                 "ai_target_reason": str(cyc_det.get("target_buy_reason") or ""),
+                "ai_allocation_pct": float(cyc_det.get("allocation_pct") or 0.0),
+                "ai_allocation_reason": str(cyc_det.get("allocation_reason") or ""),
                 "ai_auto_configured": bool(cyc_det.get("auto_configured", False)),
                 "ai_confidence": int(cyc.confidence or 0) if cyc else 0,
                 "ai_position_size_mult": float(cyc.position_size_mult or 1.0) if cyc else 1.0,
@@ -1217,6 +1219,8 @@ def _build_office_snapshot(db, user_id: str) -> dict:
             "latest_lesson": latest_lesson_by_coin.get(state.symbol, ""),
             "target_buy_price": float(cyc_det.get("target_buy_price") or 0.0),
             "target_buy_reason": str(cyc_det.get("target_buy_reason") or ""),
+            "allocation_pct": float(cyc_det.get("allocation_pct") or 0.0),
+            "allocation_reason": str(cyc_det.get("allocation_reason") or ""),
             "auto_configured": bool(cyc_det.get("auto_configured", False)),
             "ai_powered": cyc is not None,
             "updated_at": cyc.updated_at.isoformat() if (cyc and cyc.updated_at) else None,
@@ -1492,7 +1496,7 @@ def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(v
                 if "stop_loss_pct" in params:
                     state.stop_loss_pct = max(2.0, min(8.0, float(params["stop_loss_pct"])))
                 if "buy_amount" in params:
-                    state.buy_amount = max(15000.0, float(params["buy_amount"]))
+                    state.buy_amount = max(10500.0, float(params["buy_amount"]))
                 applied_message = f"Koin {req.symbol} ditambahkan/diaktifkan dengan strategi {state.strategy}."
             else:
                 if not state:

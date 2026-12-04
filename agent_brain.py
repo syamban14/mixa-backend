@@ -15,6 +15,8 @@ from database import (
 from mixa_ai import _strip_json_wrappers
 from strategy import compute_rsi
 
+INDODAX_MIN_ORDER_IDR = 10500.0
+
 VALID_STRATEGIES = {
     "MA Crossover",
     "RSI Breakout",
@@ -22,6 +24,26 @@ VALID_STRATEGIES = {
     "Grid Trading",
     "Gemini AI",
 }
+
+
+def compute_coin_capital_bounds(idr_balance: float) -> tuple:
+    """
+    Menghitung batas modal dinamis Adaptif Cerdas per koin (Rp min_buy, Rp max_buy, kapasitas slot):
+    - Saldo < Rp 10.500: tidak cukup beli (0 slot).
+    - Saldo kecil (Rp 10.500 - Rp 29.999, mis. Rp 14.000): boleh pakai hingga 96% saldo untuk 1 koin.
+    - Saldo besar (>= Rp 30.000): AI bebas atur per koin hingga 50% saldo IDR (anti all-in 1 koin).
+    """
+    bal = float(idr_balance or 0.0)
+    if bal <= 0.0:
+        return (INDODAX_MIN_ORDER_IDR, 100000.0, 1)
+    if bal < INDODAX_MIN_ORDER_IDR:
+        return (INDODAX_MIN_ORDER_IDR, INDODAX_MIN_ORDER_IDR, 0)
+    slots = max(1, int(bal // INDODAX_MIN_ORDER_IDR))
+    if bal < 30000.0:
+        max_buy = max(INDODAX_MIN_ORDER_IDR, float(round(bal * 0.96, 0)))
+        return (INDODAX_MIN_ORDER_IDR, max_buy, slots)
+    max_buy = max(INDODAX_MIN_ORDER_IDR, float(round(bal * 0.50, 0)))
+    return (INDODAX_MIN_ORDER_IDR, max_buy, slots)
 
 
 def coin_specialist_id(symbol: str) -> str:
@@ -1171,7 +1193,7 @@ def run_ai_internal_meeting_and_curate(
 
     news_digest = evaluate_news_scout_ai(mixa, db_session, user_id, news_list or [], ai_config)
     portfolio_ctx = build_db_learning_context(db_session, user_id, "PORTFOLIO")
-    max_buy_cap = max(25000.0, min(idr_balance * 0.25, 500000.0)) if idr_balance > 0 else 100000.0
+    min_buy_idr, max_buy_idr, affordable_slots = compute_coin_capital_bounds(idr_balance)
 
     prompt = f"""
 Anda adalah Rapat Komite Riset & Manajemen Portofolio Internal MIXA Trading Office.
@@ -1180,11 +1202,13 @@ Seluruh karakter hadir membawa riset masing-masing dan mengambil keputusan final
 - Quant Researcher AI: menentukan strategi optimal (MA Crossover, RSI Breakout, Bollinger Bands, Grid Trading, atau Gemini AI), TP/SL realistis (TP >= 2.5% agar menang fee Indodax), dan Macro Trend 4H.
 - Risk Officer AI: menilai mana koin yang lesu sementara (NONAKTIFKAN), mana yang buruk/berbahaya (HAPUS permanen), mengaktifkan Trailing Stop / Whale Radar / DCA secara tepat, serta melarang penyentuhan koin yang sedang HOLD posisi.
 - Per-Coin Execution Specialists: menetapkan target harga beli optimal ("target_buy_price" dalam Rupiah, rentang -3% s/d +0.3% dari harga saat ini).
-- AI Fund Manager: pemimpin rapat yang menetapkan kuota maksimal {max_active_coins} koin aktif, porsi modal buy_amount (Rp 15.000 - Rp {max_buy_cap:,.0f}), notulen rapat, serta Usulan War Room berbasis AI.
+- AI Fund Manager: pemimpin rapat yang menetapkan kuota maksimal {max_active_coins} koin aktif, alokasi modal UNIK per koin ("buy_amount" & "allocation_reason") sesuai profil likuiditas/risiko/win rate tiap koin, notulen rapat, serta Usulan War Room berbasis AI.
 
 KONDISI SALDO & HISTORI PORTOFOLIO DB:
 - Saldo IDR Tersedia: Rp {idr_balance:,.0f}
-- Maksimal Koin Aktif Diizinkan: {max_active_coins}
+- Kapasitas Slot Modal Nyata Saat Ini: {affordable_slots} koin (batas minimum bursa Indodax Rp {min_buy_idr:,.0f}/order)
+- Rentang Modal Dinamis Per Koin (Adaptif Cerdas): Rp {min_buy_idr:,.0f} s/d Rp {max_buy_idr:,.0f}
+- Maksimal Koin Watchlist Aktif: {max_active_coins}
 - {portfolio_ctx['prompt_block']}
 
 KOIN SAAT INI DI BOT MANAGEMENT:
@@ -1199,8 +1223,11 @@ ATURAN WAJIB:
    - Koin BAGUS -> add_coins (jika belum ada/masih nonaktif) atau reconfigure_coins (optimalkan parameter Bot Management-nya).
    - Koin TENGAH-TENGAH / konsolidasi / kurang momentum sementara -> deactivate_coins (nonaktifkan sementara).
    - Koin BURUK / histori rugi kronis / tidak prospektif -> delete_coins (hapus permanen).
-3. Setiap koin di add_coins dan reconfigure_coins wajib menyertakan:
-   strategy, buy_amount, take_profit_pct, stop_loss_pct, target_buy_price, target_buy_reason, use_trailing_stop, trailing_stop_pct, use_dca, dca_max_orders, dca_step_pct, use_macro_trend, use_whale_radar, use_trailing_buy, trailing_buy_pct, use_autotune, reason.
+3. Alokasi Modal Dinamis Per Koin:
+   - Jangan menyamakan modal semua koin secara kaku! Koin kuat/likuid (win rate baik) beri porsi lebih besar; altcoin berisiko beri porsi lebih kecil dalam rentang Rp {min_buy_idr:,.0f} - Rp {max_buy_idr:,.0f}.
+   - Jika Kapasitas Slot Modal == 1 (saldo kecil), alokasikan hingga Rp {max_buy_idr:,.0f} untuk koin kandidat terkuat.
+4. Setiap koin di add_coins dan reconfigure_coins wajib menyertakan:
+   strategy, buy_amount, allocation_reason, take_profit_pct, stop_loss_pct, target_buy_price, target_buy_reason, use_trailing_stop, trailing_stop_pct, use_dca, dca_max_orders, dca_step_pct, use_macro_trend, use_whale_radar, use_trailing_buy, trailing_buy_pct, use_autotune, reason.
 
 BALAS HANYA JSON VALID TANPA MARKDOWN:
 {{
@@ -1274,9 +1301,14 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
         if cur_p <= 0:
             cur_p = float(indodax_executor.get_current_price(sym) or 0.0)
         target_p = _clamp_target_buy_price(item.get("target_buy_price"), cur_p)
+        raw_amt = float(item.get("buy_amount") or min_buy_idr)
+        buy_amt = round(max(min_buy_idr, min(max_buy_idr, raw_amt)), 0)
+        alloc_pct = round((buy_amt / idr_balance) * 100.0, 1) if idr_balance > 0 else 0.0
         return {
             "strategy": strat,
-            "buy_amount": round(max(15000.0, min(max_buy_cap, float(item.get("buy_amount") or 20000.0))), 0),
+            "buy_amount": buy_amt,
+            "allocation_pct": alloc_pct,
+            "allocation_reason": str(item.get("allocation_reason") or item.get("reason") or "Alokasi modal adaptif sesuai profil risiko koin.").strip(),
             "take_profit_pct": round(max(2.5, min(15.0, float(item.get("take_profit_pct") or 5.0))), 2),
             "stop_loss_pct": round(max(2.0, min(8.0, float(item.get("stop_loss_pct") or 3.0))), 2),
             "use_trailing_stop": 1 if item.get("use_trailing_stop", True) else 0,
@@ -1429,6 +1461,8 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
         prev_details.update({
             "target_buy_price": params["target_buy_price"],
             "target_buy_reason": params["target_buy_reason"],
+            "allocation_pct": params.get("allocation_pct", 0.0),
+            "allocation_reason": params.get("allocation_reason", ""),
             "auto_configured": True,
             "strategy": params["strategy"],
         })
