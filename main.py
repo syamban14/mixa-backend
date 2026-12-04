@@ -8,7 +8,7 @@ import concurrent.futures
 from datetime import datetime
 from dotenv import load_dotenv
 
-from exchange_handler import IndodaxHandler
+from exchange_handler import IndodaxHandler, build_persisted_balances_payload
 from strategy import MovingAverageStrategy, RSIBreakoutStrategy, BollingerBandsStrategy, GridTradingStrategy, compute_rsi
 from database import init_db, BotState, TradeHistory, AppConfig, Notification, AgentCycleState, get_wib_time
 from news_scraper import NewsScraper
@@ -371,7 +371,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                                     state.dca_completed_orders = dca_count + 1
                                     
                                     time.sleep(2)
-                                    new_asset_bal = indodax_executor.get_balance().get(koin_utama, 0)
+                                    new_asset_bal = indodax_executor.get_balance(force_refresh=True).get(koin_utama, 0)
                                     if new_asset_bal > 0:
                                         new_avg_price = state.total_idr_invested / new_asset_bal
                                         state.entry_price, state.highest_price_since_buy = new_avg_price, new_avg_price
@@ -501,11 +501,14 @@ def process_coin_for_user(user_id, symbol_indodax):
         logging.info(f"[{user_id}] [{symbol_indodax}] Harga: Rp {current_price_idr:,.0f} | Sinyal: {signal}")
         
         # Eksekusi Beli / Jual
-        balances = indodax_executor.get_balance()
-        idr_bal, asset_bal = balances.get('IDR', 0), balances.get(koin_utama, 0)
+        bal_details = indodax_executor.get_balance_details()
+        balances_ok = bool(bal_details.get("ok"))
+        balances = bal_details.get("free", {}) if balances_ok else {}
+        idr_bal = float(balances.get('IDR', 0.0) or 0.0)
+        asset_bal = float(balances.get(koin_utama, 0.0) or 0.0)
         estimated_value_idr = asset_bal * current_price_idr
         
-        if estimated_value_idr < 1000 and (state.entry_price or 0.0) > 0:
+        if balances_ok and estimated_value_idr < 1000 and (state.entry_price or 0.0) > 0:
             if not indodax_executor.has_open_orders(symbol_indodax):
                 state.entry_price, state.highest_price_since_buy, state.last_buy_time, state.total_idr_invested, state.dca_completed_orders = 0.0, 0.0, 0.0, 0.0, 0
                 db_session.commit()
@@ -562,6 +565,10 @@ def process_coin_for_user(user_id, symbol_indodax):
                     state.total_idr_invested = effective_buy_amount
                     state.dca_completed_orders = 0
                     db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="BUY", price=exec_price, nominal=f"Rp {effective_buy_amount:,.0f}"))
+                    post_details = indodax_executor.get_balance_details(force_refresh=True)
+                    if post_details.get("ok"):
+                        bal_details = post_details
+                        balances_ok = True
             else:
                 last_signals[mem_key] = "BUY" # Bungkam agar tidak spam API
                 
@@ -569,7 +576,7 @@ def process_coin_for_user(user_id, symbol_indodax):
             if estimated_value_idr >= 10000 or DRY_RUN:
                 indodax_executor.cancel_all_open_orders(symbol_indodax)
                 time.sleep(1)
-                asset_bal = indodax_executor.get_balance().get(koin_utama, 0)
+                asset_bal = indodax_executor.get_balance(force_refresh=True).get(koin_utama, 0)
                 amount_to_sell = 0.001 if DRY_RUN else asset_bal 
                 
                 if indodax_executor.place_sell_order(symbol_indodax, amount_to_sell):
@@ -603,6 +610,10 @@ def process_coin_for_user(user_id, symbol_indodax):
                         )
                     except Exception as learn_err:
                         logging.warning(f"[{user_id}] [{symbol_indodax}] Gagal mencatat refleksi AI: {learn_err}")
+                    post_details = indodax_executor.get_balance_details(force_refresh=True)
+                    if post_details.get("ok"):
+                        bal_details = post_details
+                        balances_ok = True
             else:
                 last_signals[mem_key] = "SELL" # Bungkam spam
 
@@ -629,8 +640,10 @@ def process_coin_for_user(user_id, symbol_indodax):
         state.current_price = current_price_idr
         state.signal = signal
         state.mode = status_mode
-        state.balances = json.dumps(balances)
+        if balances_ok:
+            state.balances = json.dumps(build_persisted_balances_payload(bal_details))
         state.chart_data = df_history.to_json(orient='records')
+        state.last_update = get_wib_time()
         
         db_session.commit()
     

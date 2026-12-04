@@ -5,6 +5,8 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import asyncio
 import json
 import os
+import threading
+import time
 import uuid
 import jwt
 from datetime import datetime, timedelta
@@ -23,7 +25,7 @@ from agent_brain import (
     VALID_STRATEGIES,
 )
 from screener import fetch_trending_tickers
-from exchange_handler import IndodaxHandler
+from exchange_handler import IndodaxHandler, build_persisted_balances_payload, get_all_tickers_idr
 from news_scraper import NewsScraper
 from onchain_radar import (
     get_macro_onchain_snapshot,
@@ -44,6 +46,161 @@ app.add_middleware(
 
 Session = init_db()
 security = HTTPBearer()
+
+_API_BALANCE_CACHE = {}
+_API_BALANCE_LOCK = threading.Lock()
+
+
+def _parse_balance_json(raw: Optional[str]) -> dict:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _resolve_user_live_balance(
+    db,
+    user_id: str,
+    states: list,
+    force_refresh: bool = False,
+    cache_ttl_sec: float = 25.0,
+) -> dict:
+    """Sinkronkan saldo live Indodax (free + used/hold + seluruh koin) dengan fallback DB ter-fresh."""
+    balances_payload = {}
+    source = "db_cached"
+    synced_at = 0.0
+    last_error = ""
+
+    now = time.time()
+    if not force_refresh:
+        with _API_BALANCE_LOCK:
+            cached = _API_BALANCE_CACHE.get(user_id)
+            if cached and (now - float(cached.get("cached_at") or 0.0) < cache_ttl_sec):
+                balances_payload = dict(cached.get("balances_payload") or {})
+                source = cached.get("source") or "indodax_cached"
+                synced_at = float(cached.get("synced_at") or 0.0)
+
+    if not balances_payload:
+        api_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
+        sec_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
+        if api_conf and sec_conf and (api_conf.value or "").strip() and (sec_conf.value or "").strip():
+            try:
+                executor = IndodaxHandler(
+                    api_key=api_conf.value.strip(),
+                    secret_key=sec_conf.value.strip(),
+                    dry_run=False,
+                )
+                details = executor.get_balance_details(
+                    force_refresh=force_refresh,
+                    cache_ttl_sec=2.0,
+                )
+                if details.get("ok"):
+                    balances_payload = build_persisted_balances_payload(details)
+                    source = "indodax_live"
+                    synced_at = float(details.get("fetched_at") or time.time())
+                    if states:
+                        try:
+                            bal_json = json.dumps(balances_payload)
+                            for st in states:
+                                st.balances = bal_json
+                            db.commit()
+                        except Exception:
+                            db.rollback()
+                    with _API_BALANCE_LOCK:
+                        _API_BALANCE_CACHE[user_id] = {
+                            "balances_payload": dict(balances_payload),
+                            "source": source,
+                            "synced_at": synced_at,
+                            "cached_at": time.time(),
+                        }
+                else:
+                    last_error = str(details.get("error") or "")
+            except Exception as exc:
+                last_error = str(exc)
+
+    if not balances_payload and states:
+        candidates = []
+        for st in states:
+            parsed = _parse_balance_json(getattr(st, "balances", None))
+            if not parsed:
+                continue
+            has_nonzero = any(
+                (k == "IDR" or float(v or 0.0) > 0)
+                for k, v in parsed.items()
+                if not str(k).startswith("_") and isinstance(v, (int, float))
+            )
+            if not has_nonzero and "IDR" not in parsed:
+                continue
+            sync_ts = float(parsed.get("_synced_at") or 0.0)
+            upd_ts = st.last_update.timestamp() if getattr(st, "last_update", None) else 0.0
+            active_rank = 1 if getattr(st, "is_active", 0) == 1 else 0
+            candidates.append(((active_rank, sync_ts, upd_ts), parsed))
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            balances_payload = dict(candidates[0][1])
+            synced_at = float(balances_payload.get("_synced_at") or 0.0)
+            source = "db_cached"
+
+    free_map = {}
+    for k, v in balances_payload.items():
+        if str(k).startswith("_"):
+            continue
+        try:
+            free_map[str(k).upper()] = float(v or 0.0)
+        except (TypeError, ValueError):
+            pass
+
+    used_raw = balances_payload.get("_used") if isinstance(balances_payload.get("_used"), dict) else {}
+    used_map = {}
+    for k, v in used_raw.items():
+        try:
+            used_map[str(k).upper()] = float(v or 0.0)
+        except (TypeError, ValueError):
+            pass
+
+    total_raw = balances_payload.get("_total") if isinstance(balances_payload.get("_total"), dict) else {}
+    total_map = {}
+    for k in set(free_map.keys()) | set(used_map.keys()) | {str(x).upper() for x in total_raw.keys()}:
+        try:
+            tv_raw = float(total_raw.get(k) or total_raw.get(k.lower()) or 0.0)
+        except (TypeError, ValueError):
+            tv_raw = 0.0
+        total_map[k] = max(tv_raw, float(free_map.get(k, 0.0)) + float(used_map.get(k, 0.0)))
+
+    idr_free = float(free_map.get("IDR", 0.0) or 0.0)
+    idr_used = float(used_map.get("IDR", 0.0) or 0.0)
+    idr_total = max(float(total_map.get("IDR", 0.0) or 0.0), idr_free + idr_used)
+
+    has_crypto = any(sym != "IDR" and float(amt or 0.0) > 0 for sym, amt in total_map.items())
+    price_map = get_all_tickers_idr() if has_crypto else {}
+    for st in states or []:
+        if st.symbol and "/" in st.symbol and float(st.current_price or 0.0) > 0:
+            base_sym = st.symbol.split("/")[0].upper()
+            price_map[base_sym] = float(st.current_price)
+
+    crypto_value_idr = 0.0
+    for sym, amt in total_map.items():
+        if sym == "IDR" or float(amt or 0.0) <= 0:
+            continue
+        coin_price = float(price_map.get(sym, 0.0) or 0.0)
+        if coin_price > 0:
+            crypto_value_idr += float(amt) * coin_price
+
+    total_asset_idr = idr_total + crypto_value_idr
+    return {
+        "balances_payload": balances_payload,
+        "idr_free": round(idr_free, 2),
+        "idr_used": round(idr_used, 2),
+        "idr_total": round(idr_total, 2),
+        "crypto_value_idr": round(crypto_value_idr, 2),
+        "total_asset_idr": round(total_asset_idr, 2),
+        "source": source,
+        "synced_at": synced_at,
+        "error": last_error,
+    }
 
 JWT_SECRET = os.getenv("JWT_SECRET", "super-secret-mixa-key-2026")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
@@ -196,6 +353,8 @@ def get_bot_status(user_id: str = Depends(verify_token)):
         import os
         cooldown_hours = float(os.getenv('COOLDOWN_HOURS', 2.0))
         states = db.query(BotState).filter_by(user_id=user_id).all()
+        live_bal = _resolve_user_live_balance(db, user_id, states, force_refresh=False)
+        shared_balances = live_bal["balances_payload"]
         cycle_rows = db.query(AgentCycleState).filter_by(user_id=user_id).all()
         cycle_map = {r.agent_id: r for r in cycle_rows}
         result = []
@@ -217,12 +376,20 @@ def get_bot_status(user_id: str = Depends(verify_token)):
                 except Exception:
                     cyc_det = {}
             
+            row_balances = dict(shared_balances) if shared_balances else _parse_balance_json(state.balances)
             result.append({
                 "symbol": state.symbol,
                 "current_price": state.current_price,
                 "signal": state.signal,
                 "mode": state.mode,
-                "balances": json.loads(state.balances) if state.balances else {},
+                "balances": row_balances,
+                "idr_free": live_bal["idr_free"],
+                "idr_used": live_bal["idr_used"],
+                "idr_total": live_bal["idr_total"],
+                "portfolio_crypto_value_idr": live_bal["crypto_value_idr"],
+                "portfolio_total_asset_idr": live_bal["total_asset_idr"],
+                "balance_source": live_bal["source"],
+                "balance_synced_at": live_bal["synced_at"],
                 "entry_price": state.entry_price,
                 "take_profit_pct": state.take_profit_pct,
                 "stop_loss_pct": state.stop_loss_pct,
@@ -539,7 +706,7 @@ class BacktestRequest(BaseModel):
 def run_backtest(req: BacktestRequest, user_id: str = Depends(verify_token)):
     # Logika backtest dengan estimasi biaya fee & slippage Indodax agar realistis
     try:
-        from exchange_handler import IndodaxHandler
+        from exchange_handler import IndodaxHandler, build_persisted_balances_payload, get_all_tickers_idr
         handler = IndodaxHandler(api_key="", secret_key="", dry_run=True)
         symbol_api = req.symbol.replace("/", "")
         
@@ -987,14 +1154,14 @@ def _build_office_snapshot(db, user_id: str) -> dict:
     max_c_conf = db.query(AppConfig).filter_by(user_id=user_id, key="MAX_ACTIVE_COINS").first()
     max_open_coins = int(max_c_conf.value) if max_c_conf and max_c_conf.value else 5
 
-    idr_balance = 0.0
-    crypto_value = 0.0
-    if states:
-        try:
-            first_bal = json.loads(states[0].balances) if states[0].balances else {}
-            idr_balance = float(first_bal.get("IDR", 0.0) or 0.0)
-        except Exception:
-            idr_balance = 0.0
+    live_bal = _resolve_user_live_balance(db, user_id, states, force_refresh=False)
+    idr_balance = live_bal["idr_total"]
+    crypto_value = live_bal["crypto_value_idr"]
+    live_total_map = (
+        live_bal["balances_payload"].get("_total")
+        if isinstance(live_bal["balances_payload"].get("_total"), dict)
+        else live_bal["balances_payload"]
+    )
 
     cooldown_count = 0
     buy_signals = []
@@ -1003,17 +1170,10 @@ def _build_office_snapshot(db, user_id: str) -> dict:
     coin_summaries = []
 
     for state in active_states:
-        bal = {}
-        try:
-            bal = json.loads(state.balances) if state.balances else {}
-        except Exception:
-            bal = {}
-
-        base_coin = state.symbol.split("/")[0]
-        coin_amt = float(bal.get(base_coin, 0.0) or 0.0)
+        base_coin = state.symbol.split("/")[0].upper()
+        coin_amt = float(live_total_map.get(base_coin, 0.0) or 0.0)
         price = float(state.current_price or 0.0)
         entry = float(state.entry_price or 0.0)
-        crypto_value += coin_amt * price
 
         pnl_pct = ((price - entry) / entry * 100.0) if (entry > 0 and price > 0) else 0.0
 
@@ -1356,6 +1516,12 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         "timestamp": get_wib_time().isoformat(),
         "mood": mood,
         "total_asset_idr": round(total_asset, 0),
+        "idr_balance_free": round(live_bal["idr_free"], 0),
+        "idr_balance_used": round(live_bal["idr_used"], 0),
+        "idr_balance_total": round(live_bal["idr_total"], 0),
+        "crypto_value_idr": round(live_bal["crypto_value_idr"], 0),
+        "balance_source": live_bal["source"],
+        "balance_synced_at": live_bal["synced_at"],
         "initial_balance": round(initial_balance, 0),
         "global_pnl_pct": round(global_pnl_pct, 2),
         "active_coins_count": len(active_states),
@@ -1665,6 +1831,27 @@ def trigger_ai_internal_curation(user_id: str = Depends(verify_token)):
         return {
             "report": report,
             "snapshot": _build_office_snapshot(db, user_id),
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/balance/sync")
+def sync_indodax_balance(user_id: str = Depends(verify_token)):
+    db = Session()
+    try:
+        states = db.query(BotState).filter_by(user_id=user_id).all()
+        live_bal = _resolve_user_live_balance(db, user_id, states, force_refresh=True)
+        return {
+            "status": "ok" if live_bal["source"] == "indodax_live" else "fallback",
+            "idr_free": live_bal["idr_free"],
+            "idr_used": live_bal["idr_used"],
+            "idr_total": live_bal["idr_total"],
+            "crypto_value_idr": live_bal["crypto_value_idr"],
+            "total_asset_idr": live_bal["total_asset_idr"],
+            "source": live_bal["source"],
+            "synced_at": live_bal["synced_at"],
+            "error": live_bal["error"],
         }
     finally:
         db.close()
