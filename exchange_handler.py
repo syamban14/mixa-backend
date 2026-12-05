@@ -17,6 +17,7 @@ _KEY_LOCKS_GUARD = threading.Lock()
 _KEY_LOCKS = {}
 _LAST_NONCES = {}
 _BALANCE_CACHE = {}
+_OPEN_ORDERS_CACHE = {}
 _TICKERS_CACHE = {"ts": 0.0, "prices": {}}
 _TICKERS_LOCK = threading.Lock()
 
@@ -264,6 +265,7 @@ def invalidate_balance_cache(api_key: str):
     key = api_key or ""
     with _KEY_LOCKS_GUARD:
         _BALANCE_CACHE.pop(key, None)
+        _OPEN_ORDERS_CACHE.pop(key, None)
 
 
 def get_all_tickers_idr(cache_ttl_sec: float = 30.0) -> dict:
@@ -776,11 +778,153 @@ class IndodaxHandler:
             with _indodax_private_lock(self.api_key):
                 open_orders = self.exchange.fetch_open_orders(symbol)
                 for order in open_orders:
-                    logging.info(f"Membatalkan order {symbol} yang menggantung: ID {order['id']}")
-                    self.exchange.cancel_order(order['id'], symbol)
+                    side = (order.get('side') or (order.get('info') or {}).get('type') or 'buy').lower()
+                    logging.info(f"Membatalkan order {symbol} ({side}) yang menggantung: ID {order['id']}")
+                    self.exchange.cancel_order(order['id'], symbol, {'side': side})
             invalidate_balance_cache(self.api_key)
         except Exception as e:
             logging.error(f"Gagal membatalkan open orders untuk {symbol}: {e}")
+
+    def get_open_orders(
+        self,
+        symbol: str = None,
+        force_refresh: bool = False,
+        cache_ttl_sec: float = 10.0,
+    ) -> dict:
+        """Mengambil daftar Open Limit Orders Indodax (ternormalisasi & cache aman lintas thread)."""
+        if self.dry_run and not self.api_key:
+            return {"ok": True, "orders": [], "fetched_at": time.time(), "error": ""}
+
+        now = time.time()
+        if symbol is None and not force_refresh and self.api_key:
+            with _KEY_LOCKS_GUARD:
+                cached = _OPEN_ORDERS_CACHE.get(self.api_key)
+                if cached and (now - float(cached.get("fetched_at") or 0.0) < cache_ttl_sec):
+                    return {
+                        "ok": True,
+                        "orders": [dict(o) for o in (cached.get("orders") or [])],
+                        "fetched_at": float(cached.get("fetched_at") or 0.0),
+                        "error": "",
+                    }
+
+        with _indodax_private_lock(self.api_key):
+            now = time.time()
+            if symbol is None and not force_refresh and self.api_key:
+                with _KEY_LOCKS_GUARD:
+                    cached = _OPEN_ORDERS_CACHE.get(self.api_key)
+                    if cached and (now - float(cached.get("fetched_at") or 0.0) < cache_ttl_sec):
+                        return {
+                            "ok": True,
+                            "orders": [dict(o) for o in (cached.get("orders") or [])],
+                            "fetched_at": float(cached.get("fetched_at") or 0.0),
+                            "error": "",
+                        }
+
+            last_err = None
+            raw_orders = None
+            for attempt in range(2):
+                try:
+                    raw_orders = self.exchange.fetch_open_orders(symbol)
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+                    if attempt == 0 and "nonce" in str(e).lower():
+                        time.sleep(0.2)
+                        continue
+                    break
+
+            if last_err is not None or raw_orders is None:
+                logging.error(f"Gagal mengambil daftar open orders Indodax: {last_err}")
+                return {"ok": False, "orders": [], "fetched_at": 0.0, "error": str(last_err)}
+
+            normalized = []
+            cur_ts = time.time()
+            for o in raw_orders:
+                if not isinstance(o, dict):
+                    continue
+                info = o.get("info") if isinstance(o.get("info"), dict) else {}
+                order_id = str(o.get("id") or info.get("order_id") or "")
+                sym = str(o.get("symbol") or symbol or "").upper()
+                base_coin = sym.split("/")[0].lower() if "/" in sym else ""
+                side = str(o.get("side") or info.get("type") or "buy").upper()
+                price = float(o.get("price") or info.get("price") or 0.0)
+
+                if side == "BUY":
+                    total_idr = float(info.get("order_idr") or info.get("order_rp") or o.get("cost") or 0.0)
+                    remaining_idr = float(info.get("remain_idr") or info.get("remain_rp") or total_idr)
+                    amount_base = (total_idr / price) if price > 0 else float(o.get("amount") or 0.0)
+                    remaining_base = (remaining_idr / price) if price > 0 else float(o.get("remaining") or amount_base)
+                else:
+                    amount_base = float(info.get(f"order_{base_coin}") or o.get("amount") or 0.0)
+                    remaining_base = float(info.get(f"remain_{base_coin}") or o.get("remaining") or amount_base)
+                    total_idr = amount_base * price
+                    remaining_idr = remaining_base * price
+
+                raw_ts = info.get("submit_time") or o.get("timestamp") or 0
+                try:
+                    ts_num = float(raw_ts or 0)
+                except (TypeError, ValueError):
+                    ts_num = 0.0
+                submit_time = int(ts_num / 1000.0) if ts_num > 1e11 else int(ts_num)
+                age_minutes = round(max(0.0, (cur_ts - submit_time) / 60.0), 1) if submit_time > 0 else 0.0
+                auto_cancel_limit_min = 30 if side == "BUY" else 5
+
+                normalized.append({
+                    "order_id": order_id,
+                    "symbol": sym,
+                    "side": side,
+                    "price": round(price, 6),
+                    "amount_base": round(amount_base, 8),
+                    "remaining_base": round(remaining_base, 8),
+                    "total_idr": round(total_idr, 0),
+                    "remaining_idr": round(remaining_idr, 0),
+                    "submit_time": submit_time,
+                    "age_minutes": age_minutes,
+                    "auto_cancel_limit_min": auto_cancel_limit_min,
+                })
+
+            normalized.sort(key=lambda item: item["submit_time"], reverse=True)
+            fetched_at = time.time()
+            if symbol is None and self.api_key:
+                with _KEY_LOCKS_GUARD:
+                    _OPEN_ORDERS_CACHE[self.api_key] = {
+                        "orders": [dict(o) for o in normalized],
+                        "fetched_at": fetched_at,
+                    }
+            return {"ok": True, "orders": normalized, "fetched_at": fetched_at, "error": ""}
+
+    def cancel_order_by_id(self, order_id: str, symbol: str, side: str) -> dict:
+        """Membatalkan 1 open order spesifik di Indodax secara aman dengan parameter side."""
+        clean_side = (side or "buy").lower()
+        try:
+            with _indodax_private_lock(self.api_key):
+                last_err = None
+                resp = None
+                for attempt in range(2):
+                    try:
+                        resp = self.exchange.cancel_order(str(order_id), symbol, {"side": clean_side})
+                        last_err = None
+                        break
+                    except Exception as e:
+                        last_err = e
+                        if attempt == 0 and "nonce" in str(e).lower():
+                            time.sleep(0.2)
+                            continue
+                        break
+                if last_err is not None:
+                    raise last_err
+            invalidate_balance_cache(self.api_key)
+            return {
+                "ok": True,
+                "order_id": str(order_id),
+                "symbol": symbol,
+                "side": clean_side.upper(),
+                "raw": resp,
+            }
+        except Exception as e:
+            logging.error(f"Gagal membatalkan order {symbol} #{order_id} ({clean_side}): {e}")
+            return {"ok": False, "error": str(e)}
 
     def get_orderbook_imbalance(self, symbol: str, depth_pct: float = 2.0) -> dict:
         """

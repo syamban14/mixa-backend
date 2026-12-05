@@ -207,6 +207,26 @@ def _resolve_user_live_balance(
         "error": last_error,
     }
 
+
+def _fetch_user_open_orders(
+    db,
+    user_id: str,
+    force_refresh: bool = False,
+    cache_ttl_sec: float = 15.0,
+) -> dict:
+    """Mengambil daftar Open Limit Orders Indodax milik user dengan cache aman."""
+    api_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
+    sec_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
+    if not api_conf or not sec_conf or not (api_conf.value or "").strip() or not (sec_conf.value or "").strip():
+        return {"ok": True, "orders": [], "fetched_at": 0.0, "error": ""}
+
+    executor = IndodaxHandler(
+        api_key=api_conf.value.strip(),
+        secret_key=sec_conf.value.strip(),
+        dry_run=False,
+    )
+    return executor.get_open_orders(force_refresh=force_refresh, cache_ttl_sec=cache_ttl_sec)
+
 JWT_SECRET = os.getenv("JWT_SECRET", "super-secret-mixa-key-2026")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 
@@ -1524,6 +1544,8 @@ def _build_office_snapshot(db, user_id: str) -> dict:
             except Exception:
                 pass
 
+    open_orders_res = _fetch_user_open_orders(db, user_id, force_refresh=False, cache_ttl_sec=20.0)
+
     return {
         "timestamp": get_wib_time().isoformat(),
         "mood": mood,
@@ -1534,6 +1556,8 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         "crypto_value_idr": round(live_bal["crypto_value_idr"], 0),
         "balance_source": live_bal["source"],
         "balance_synced_at": live_bal["synced_at"],
+        "open_orders": open_orders_res.get("orders", []),
+        "open_orders_count": len(open_orders_res.get("orders", [])),
         "initial_balance": round(initial_balance, 0),
         "global_pnl_pct": round(global_pnl_pct, 2),
         "active_coins_count": len(active_states),
@@ -1845,6 +1869,76 @@ def trigger_ai_internal_curation(user_id: str = Depends(verify_token)):
         return {
             "report": report,
             "snapshot": _build_office_snapshot(db, user_id),
+        }
+    finally:
+        db.close()
+
+
+class CancelOrderRequest(BaseModel):
+    order_id: str
+    symbol: str
+    side: str
+
+
+@app.get("/api/orders/open")
+def get_open_orders_api(refresh: bool = False, user_id: str = Depends(verify_token)):
+    db = Session()
+    try:
+        res = _fetch_user_open_orders(db, user_id, force_refresh=refresh)
+        return {
+            "status": "ok" if res["ok"] else "error",
+            "orders": res["orders"],
+            "count": len(res["orders"]),
+            "fetched_at": res["fetched_at"],
+            "error": res["error"],
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/orders/cancel")
+def cancel_open_order_api(req: CancelOrderRequest, user_id: str = Depends(verify_token)):
+    db = Session()
+    try:
+        api_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
+        sec_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
+        if not api_conf or not sec_conf or not (api_conf.value or "").strip() or not (sec_conf.value or "").strip():
+            raise HTTPException(status_code=400, detail="API Key Indodax belum diatur.")
+
+        executor = IndodaxHandler(
+            api_key=api_conf.value.strip(),
+            secret_key=sec_conf.value.strip(),
+            dry_run=False,
+        )
+        res = executor.cancel_order_by_id(req.order_id, req.symbol, req.side)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=f"Gagal membatalkan order: {res.get('error')}")
+
+        with _API_BALANCE_LOCK:
+            _API_BALANCE_CACHE.pop(user_id, None)
+        states = db.query(BotState).filter_by(user_id=user_id).all()
+        live_bal = _resolve_user_live_balance(db, user_id, states, force_refresh=True)
+        updated = executor.get_open_orders(force_refresh=True)
+
+        msg = f"Order {req.side.upper()} {req.symbol} (#{req.order_id}) berhasil dibatalkan manual."
+        db.add(
+            OfficeDecisionLog(
+                user_id=user_id,
+                symbol=req.symbol,
+                role="Execution Desk",
+                action_type="manual_cancel_order",
+                summary=msg,
+                status="executed",
+            )
+        )
+        db.add(Notification(user_id=user_id, message=msg, type="info"))
+        db.commit()
+
+        return {
+            "status": "ok",
+            "message": msg,
+            "orders": updated.get("orders", []),
+            "balance": live_bal,
         }
     finally:
         db.close()
