@@ -14,7 +14,7 @@ from database import (
 )
 from mixa_ai import _strip_json_wrappers
 from strategy import compute_rsi
-from exchange_handler import get_btc_regime_status
+from exchange_handler import get_all_tickers_idr, get_btc_regime_status
 from onchain_radar import (
     get_macro_onchain_snapshot,
     get_coin_onchain_signal,
@@ -1211,6 +1211,12 @@ def run_ai_internal_meeting_and_curate(
     existing_map = {s.symbol: s for s in all_states}
 
     price_lookup = {}
+    try:
+        for base_sym, live_p in (get_all_tickers_idr() or {}).items():
+            if float(live_p or 0.0) > 0:
+                price_lookup[f"{base_sym}/IDR"] = float(live_p)
+    except Exception:
+        pass
     for mk in top_volume or []:
         sym_m = mk.get("symbol")
         if sym_m and mk.get("price"):
@@ -1221,11 +1227,12 @@ def run_ai_internal_meeting_and_curate(
     for st in all_states:
         base = st.symbol.split("/")[0]
         asset_bal = float(balances.get(base, 0.0) or 0.0)
-        cur_p = float(st.current_price or price_lookup.get(st.symbol) or 0.0)
+        cur_p = float(price_lookup.get(st.symbol) or st.current_price or 0.0)
         if cur_p <= 0:
             cur_p = float(indodax_executor.get_current_price(st.symbol) or 0.0)
         if cur_p > 0:
             price_lookup[st.symbol] = cur_p
+            st.current_price = cur_p
 
         val_idr = asset_bal * cur_p
         has_open_ord = bool(indodax_executor.has_open_orders(st.symbol))

@@ -130,6 +130,7 @@ def get_btc_regime_status(
             executor = indodax_executor if indodax_executor is not None else IndodaxHandler("", "", dry_run=True)
             df = executor.fetch_hidden_ohlcv("BTCIDR", tf="15", limit=32)
             if df is not None and not df.empty and len(df) >= 20:
+                live_c = float(df.iloc[-1]["close"])
                 last_c = float(df.iloc[-2]["close"])
                 c_1h = float(df.iloc[-6]["close"])
                 c_4h = float(df.iloc[-18]["close"])
@@ -151,13 +152,15 @@ def get_btc_regime_status(
                     regime = "NORMAL"
 
                 summary = (
-                    f"BTC {regime} (Rp {last_c:,.0f} | 1j {chg_1h:+.2f}% | 4j {chg_4h:+.2f}% | vs EMA20 {ema_dist:+.2f}%)"
+                    f"BTC {regime} (Live Rp {live_c:,.0f} | Close 15m Rp {last_c:,.0f} | 1j {chg_1h:+.2f}% | 4j {chg_4h:+.2f}% | vs EMA20 {ema_dist:+.2f}%)"
                     + (" — Altcoin BUY ditahan" if block_alt else "")
                 )
                 result = {
                     "regime": regime,
                     "block_altcoin_buy": block_alt,
-                    "btc_price": round(last_c, 0),
+                    "btc_price": round(live_c, 0),
+                    "btc_live_price": round(live_c, 0),
+                    "btc_close_15m": round(last_c, 0),
                     "change_1h_pct": round(chg_1h, 2),
                     "change_4h_pct": round(chg_4h, 2),
                     "ema20_distance_pct": round(ema_dist, 2),
@@ -178,6 +181,8 @@ def get_btc_regime_status(
         "regime": "UNKNOWN",
         "block_altcoin_buy": False,
         "btc_price": 0.0,
+        "btc_live_price": 0.0,
+        "btc_close_15m": 0.0,
         "change_1h_pct": 0.0,
         "change_4h_pct": 0.0,
         "ema20_distance_pct": 0.0,
