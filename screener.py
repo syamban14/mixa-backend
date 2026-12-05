@@ -1,39 +1,138 @@
 import logging
+import requests
 from database import BotState
 from exchange_handler import IndodaxHandler
 from mixa_ai import load_user_ai_config
 from agent_brain import load_user_autonomy_config, run_ai_internal_meeting_and_curate
 
+STABLECOIN_BASES = {"USDT", "USDC", "IDRT", "DAI", "BUSD", "TUSD", "FDUSD", "USDP", "USDE"}
+
+
+def _rank_market_candidates(idr_markets: list) -> list:
+    """Ambil top 25 pair paling likuid lalu urutkan berdasarkan momentum sehat + likuiditas."""
+    if not idr_markets:
+        return []
+    idr_markets.sort(key=lambda x: x['volume'], reverse=True)
+    top_liquid = idr_markets[:25]
+    max_vol = max((m['volume'] for m in top_liquid), default=1.0) or 1.0
+
+    def _opportunity_score(m: dict) -> float:
+        chg = float(m.get('change') or 0.0)
+        vol_score = (float(m.get('volume') or 0.0) / max_vol) * 15.0
+        # Prioritaskan momentum sehat (-5% .. +25%); hindari FOMO pucuk > +40%
+        if 0.5 <= chg <= 25.0:
+            mom_score = 30.0 + chg
+        elif -5.0 <= chg < 0.5:
+            mom_score = 20.0 + chg
+        elif 25.0 < chg <= 40.0:
+            mom_score = 25.0 - (chg - 25.0) * 0.5
+        elif chg > 40.0:
+            mom_score = 5.0 - (chg - 40.0) * 0.2
+        else:
+            mom_score = 10.0 + chg
+        return mom_score + vol_score
+
+    top_liquid.sort(key=_opportunity_score, reverse=True)
+    return top_liquid[:20]
+
 
 def fetch_trending_tickers(indodax_executor: IndodaxHandler) -> list:
-    """Mengambil top 20 koin IDR yang sedang trending secara global."""
+    """Mengambil top 20 koin IDR likuid & potensial menggunakan /api/summaries Indodax."""
+    idr_markets = []
+    try:
+        resp = requests.get("https://indodax.com/api/summaries", timeout=10)
+        resp.raise_for_status()
+        payload = resp.json() or {}
+        tickers = payload.get("tickers") or {}
+        prices_24h = payload.get("prices_24h") or {}
+        prices_7d = payload.get("prices_7d") or {}
+
+        for pair_key, row in tickers.items():
+            if not str(pair_key).endswith("_idr") or not isinstance(row, dict):
+                continue
+            base = str(pair_key)[:-4].upper()
+            if base in STABLECOIN_BASES:
+                continue
+            sym = f"{base}/IDR"
+            compact_key = f"{base.lower()}idr"
+
+            try:
+                last = float(row.get("last") or 0.0)
+                vol_idr = float(row.get("vol_idr") or 0.0)
+                low = float(row.get("low") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if last <= 0.0 or vol_idr <= 0.0:
+                continue
+
+            try:
+                p24 = float(prices_24h.get(compact_key) or 0.0)
+            except (TypeError, ValueError):
+                p24 = 0.0
+            if p24 > 0.0:
+                change_24h = ((last - p24) / p24) * 100.0
+            elif low > 0.0:
+                change_24h = ((last - low) / low) * 100.0
+            else:
+                change_24h = 0.0
+
+            try:
+                p7 = float(prices_7d.get(compact_key) or 0.0)
+            except (TypeError, ValueError):
+                p7 = 0.0
+            change_7d = (((last - p7) / p7) * 100.0) if p7 > 0.0 else 0.0
+
+            idr_markets.append({
+                'symbol': sym,
+                'price': last,
+                'volume': vol_idr,
+                'change': round(change_24h, 2),
+                'change_7d': round(change_7d, 2),
+            })
+
+        if idr_markets:
+            return _rank_market_candidates(idr_markets)
+    except Exception as e:
+        logging.warning(f"[SCREENER GLOBAL] Gagal mengambil /api/summaries Indodax ({e}), mencoba fallback CCXT...")
+
+    # Fallback CCXT jika /api/summaries bermasalah (tanpa mewajibkan percentage != None)
     try:
         tickers = indodax_executor.exchange.fetch_tickers()
     except Exception as e:
         logging.error(f"[SCREENER GLOBAL] Gagal mengambil tickers dari Indodax: {e}")
         return []
 
-    idr_markets = []
-    for sym, data in tickers.items():
-        if sym.endswith('/IDR'):
-            vol = data.get('quoteVolume', 0)
-            change = data.get('percentage', 0)
-            price = data.get('last', 0)
-            if vol is not None and change is not None:
-                idr_markets.append({
-                    'symbol': sym,
-                    'price': float(price or 0.0),
-                    'volume': float(vol or 0.0),
-                    'change': float(change or 0.0),
-                })
+    for sym, data in (tickers or {}).items():
+        if not str(sym).endswith('/IDR') or not isinstance(data, dict):
+            continue
+        base = sym.split('/')[0].upper()
+        if base in STABLECOIN_BASES:
+            continue
+        try:
+            vol = float(data.get('quoteVolume') or 0.0)
+            price = float(data.get('last') or 0.0)
+            low = float(data.get('low') or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0.0 or vol <= 0.0:
+            continue
+        pct = data.get('percentage')
+        if pct is not None:
+            change_24h = float(pct or 0.0)
+        elif low > 0.0:
+            change_24h = ((price - low) / low) * 100.0
+        else:
+            change_24h = 0.0
 
-    # Sortir berdasarkan Volume IDR terbesar, lalu ambil top 20
-    idr_markets.sort(key=lambda x: x['volume'], reverse=True)
-    top_volume = idr_markets[:20]
+        idr_markets.append({
+            'symbol': sym,
+            'price': price,
+            'volume': vol,
+            'change': round(change_24h, 2),
+            'change_7d': 0.0,
+        })
 
-    # Sortir top 20 berdasarkan kenaikan (Trending/Momentum)
-    top_volume.sort(key=lambda x: x['change'], reverse=True)
-    return top_volume
+    return _rank_market_candidates(idr_markets)
 
 
 def run_auto_screener_for_user(

@@ -14,6 +14,7 @@ from database import (
 )
 from mixa_ai import _strip_json_wrappers
 from strategy import compute_rsi
+from exchange_handler import get_btc_regime_status
 from onchain_radar import (
     get_macro_onchain_snapshot,
     get_coin_onchain_signal,
@@ -520,6 +521,7 @@ def evaluate_coin_committee_ai(
     ai_config: dict,
     autonomy_cfg: dict,
     btc_regime: Optional[dict] = None,
+    macro_4h_bearish: bool = False,
 ) -> dict:
     """
     Komite Multi-Agent Per-Koin (Coin Specialist + MIXA Strategist + Risk Officer -> AI Fund Manager).
@@ -565,17 +567,57 @@ def evaluate_coin_committee_ai(
         else ""
     )
 
+    # Ringkasan teknikal multi-faktor profesional dari candle close
+    closed_df = df.iloc[:-1] if df is not None and len(df) >= 2 else df
+    trend_struct = "NETRAL"
+    chg_1h_pct = 0.0
+    chg_4h_pct = 0.0
+    vol_ratio = 1.0
+    dist_low20_pct = 0.0
+    dist_high20_pct = 0.0
+    if closed_df is not None and not closed_df.empty:
+        c_ser = closed_df["close"].astype(float)
+        last_close = float(c_ser.iloc[-1])
+        ema9 = float(c_ser.ewm(span=9, adjust=False).mean().iloc[-1])
+        ema21 = float(c_ser.ewm(span=21, adjust=False).mean().iloc[-1])
+        sma50 = float(c_ser.rolling(window=min(50, len(c_ser))).mean().iloc[-1])
+        if ema9 > ema21 > sma50:
+            trend_struct = "BULLISH_ALIGNED (EMA9 > EMA21 > SMA50)"
+        elif ema9 < ema21 < sma50:
+            trend_struct = "BEARISH_ALIGNED (EMA9 < EMA21 < SMA50)"
+        else:
+            trend_struct = f"TRANSITION (EMA9 {'>' if ema9 > ema21 else '<'} EMA21)"
+        if len(c_ser) >= 5 and float(c_ser.iloc[-5]) > 0:
+            chg_1h_pct = ((last_close - float(c_ser.iloc[-5])) / float(c_ser.iloc[-5])) * 100.0
+        if len(c_ser) >= 17 and float(c_ser.iloc[-17]) > 0:
+            chg_4h_pct = ((last_close - float(c_ser.iloc[-17])) / float(c_ser.iloc[-17])) * 100.0
+        if "volume" in closed_df.columns and len(closed_df) >= 3:
+            v_ser = closed_df["volume"].astype(float)
+            avg_v20 = float(v_ser.tail(20).mean() or 0.0)
+            if avg_v20 > 0:
+                vol_ratio = float(v_ser.iloc[-1]) / avg_v20
+        low20 = float(closed_df["low"].tail(20).min()) if "low" in closed_df.columns else float(c_ser.tail(20).min())
+        high20 = float(closed_df["high"].tail(20).max()) if "high" in closed_df.columns else float(c_ser.tail(20).max())
+        if low20 > 0:
+            dist_low20_pct = ((last_close - low20) / low20) * 100.0
+        if last_close > 0:
+            dist_high20_pct = ((high20 - last_close) / last_close) * 100.0
+
     prompt = f"""
-Anda adalah Komite Investasi AI Otonom MIXA yang mengelola koin {symbol}.
+Anda adalah Komite Investasi AI Otonom Profesional MIXA yang mengelola koin {symbol}.
 Komite terdiri dari: Coin Execution Specialist ({base_coin}), MIXA Strategist, Risk Officer, dan AI Fund Manager (penentu akhir modal & eksekusi).
-Anda WAJIB belajar dari histori database di bawah ini agar tidak mengulangi kesalahan sebelumnya.
+Berperilakulah seperti desk trading institusional yang PROAKTIF mencari profit bersih (net-of-fee) sekaligus disiplin menjaga risiko, serta WAJIB belajar dari histori database di bawah ini.
 
 KONDISI PASAR {symbol}:
 - Harga Saat Ini: Rp {current_price:,.0f}
 - RSI-14 (Candle Close): {rsi_val:.2f}
+- Struktur Tren 15m: {trend_struct} | Perubahan 1J: {chg_1h_pct:+.2f}% | Perubahan 4J: {chg_4h_pct:+.2f}%
+- Volume Surge Ratio: {vol_ratio:.2f}x rata-rata 20 candle (>= 1.5x menandakan konfirmasi momentum/minat beli)
+- Jarak Posisi Harga: {dist_low20_pct:+.2f}% di atas Support 20-candle | {dist_high20_pct:+.2f}% menuju Resistance 20-candle
+- Status Macro 4H (SMA50 4H): {"BEARISH (harga di bawah SMA50 4H)" if macro_4h_bearish else "BULLISH / NETRAL"}
 - Strategi Aktif: {state.strategy} (TP {state.take_profit_pct}% / SL {state.stop_loss_pct}%)
 - Sinyal Kandidat Teknikal: {candidate_signal}
-- Status Posisi: {"MEMEGANG ASET (Entry Rp " + f"{entry_price:,.0f}" + f", PnL {unrealized_pnl:+.2f}%)" if has_pos else "TIDAK MEMEGANG ASET (Siap Entry jika aman)"}
+- Status Posisi: {"MEMEGANG ASET (Entry Rp " + f"{entry_price:,.0f}" + f", PnL {unrealized_pnl:+.2f}%)" if has_pos else "TIDAK MEMEGANG ASET (Siap Entry jika konfluensi kuat)"}
 - Rasio Orderbook Jual/Beli (Whale Radar): {whale_ratio:.2f}x (>=3.0 berarti tembok jual berat)
 - Sentimen News Scout AI: {news_info.get('sentiment')} (skor {news_info.get('score')}) - {news_info.get('headline')}{btc_regime_line}
 
@@ -586,13 +628,14 @@ KONDISI PASAR {symbol}:
 
 {learning_ctx['prompt_block']}
 
-ATURAN KETAT:
+ATURAN KETAT & PROAKTIF:
 1. Jika TIDAK MEMEGANG ASET, DILARANG menghasilkan final_signal "SELL".
 2. Jika SUDAH MEMEGANG ASET, DILARANG menghasilkan final_signal "BUY".
-3. Jika sinyal kandidat adalah "BUY" tetapi histori DB menunjukkan loss beruntun / win rate buruk / tembok jual tinggi / berita bearish berat, AI Fund Manager wajib mem-VETO ("fund_manager_decision": "VETO", "final_signal": "HOLD").
-4. Atur "position_size_mult" antara 0.5 (ketat/berisiko) hingga 1.25 (sangat yakin & histori kuat).
-5. Nilai minimum keyakinan agar BUY boleh disetujui user ini adalah {min_conf}%.
-6. Tentukan "target_buy_price" (harga limit order BUY optimal dalam Rupiah, rentang aman -3% s/d +0.3% dari harga saat ini) beserta "target_buy_reason".
+3. PROAKTIF AI-INITIATED BUY: Meskipun Sinyal Kandidat Teknikal masih "HOLD", jika TIDAK MEMEGANG ASET dan seluruh faktor selaras kuat (tren bullish atau pantulan support + volume sehat/on-chain bagus + ruang profit menuju resistance > 1.5% melampaui fee Maker ~0.44% PP + BTC tidak dump), tim BOLEH berinisiatif menyetujui `"fund_manager_decision": "APPROVE"`, `"final_signal": "BUY"`, `confidence >= {min_conf}`, beserta `"target_buy_price"` optimal. Jangan memaksa BUY jika pasar jatuh bebas atau risk/reward buruk!
+4. PROAKTIF PROFIT-LOCK SELL: Jika SUDAH MEMEGANG ASET dan momentum berbalik melemah / tembok jual tebal / berita FUD berat sebelum SL tersentuh, tim BOLEH menyetujui `"final_signal": "SELL"` dengan `confidence >= {min_conf}`.
+5. Jika sinyal kandidat adalah "BUY" tetapi histori DB menunjukkan loss beruntun / win rate buruk / tembok jual tinggi / berita bearish berat, AI Fund Manager wajib mem-VETO ("fund_manager_decision": "VETO", "final_signal": "HOLD").
+6. Atur "position_size_mult" antara 0.5 (ketat/berisiko) hingga 1.25 (sangat yakin & histori kuat).
+7. Tentukan "target_buy_price" (harga limit order BUY optimal dalam Rupiah, rentang aman -3% s/d +0.3% dari harga saat ini) beserta "target_buy_reason".
 
 BALAS HANYA JSON VALID TANPA MARKDOWN:
 {{
@@ -1153,6 +1196,7 @@ def run_ai_internal_meeting_and_curate(
     news_list: list,
     ai_config: dict,
     autonomy_cfg: dict,
+    btc_regime: Optional[dict] = None,
 ) -> dict:
     """
     Rapat Internal Riset & Kurasi Portofolio oleh seluruh karakter AI:
@@ -1241,6 +1285,7 @@ def run_ai_internal_meeting_and_curate(
             "symbol": sym,
             "price": p,
             "change_24h": round(float(mk.get("change") or 0.0), 2),
+            "change_7d": round(float(mk.get("change_7d") or 0.0), 2),
             "volume_idr": round(float(mk.get("volume") or 0.0), 0),
             "rsi_15m": rsi_est,
             "db_win_rate": m_ctx["coin_win_rate"],
@@ -1254,23 +1299,33 @@ def run_ai_internal_meeting_and_curate(
 
     news_digest = evaluate_news_scout_ai(mixa, db_session, user_id, news_list or [], ai_config)
     macro_onchain = news_digest.get("macro_onchain") or get_macro_onchain_snapshot()
+    if btc_regime is None:
+        btc_regime = get_btc_regime_status(indodax_executor)
     portfolio_ctx = build_db_learning_context(db_session, user_id, "PORTFOLIO")
     min_buy_idr, max_buy_idr, affordable_slots = compute_coin_capital_bounds(idr_balance)
+    current_active_count = sum(1 for st in all_states if st.is_active == 1)
+    target_min_active = min(max(1, int(max_active_coins or 5)), max(0, int(affordable_slots)))
+    sample_cand = market_candidates[0] if market_candidates else {"symbol": "BTC/IDR", "price": 850000000.0}
+    sample_sym = sample_cand.get("symbol", "BTC/IDR")
+    sample_price = round(float(sample_cand.get("price") or 850000000.0) * 0.998, 2)
+    sample_amt = round(max(min_buy_idr, min(max_buy_idr, round(idr_balance * 0.45, 0) if idr_balance >= min_buy_idr else min_buy_idr)), 0)
 
     prompt = f"""
 Anda adalah Rapat Komite Riset & Manajemen Portofolio Internal MIXA Trading Office.
-Seluruh karakter hadir membawa riset masing-masing dan mengambil keputusan final portofolio Bot Management:
-- News Scout AI: membawa sentimen berita ({news_digest.get('sentiment')} skor {news_digest.get('score')}: {news_digest.get('headline')}) + suhu on-chain makro ({macro_onchain.get('summary')}) & kandidat pasar Indodax.
-- Quant Researcher AI: menentukan strategi optimal (MA Crossover, RSI Breakout, Bollinger Bands, Grid Trading, atau Gemini AI), TP/SL realistis (TP >= 2.5% agar menang fee Indodax), dan Macro Trend 4H.
+Seluruh karakter hadir sebagai profesional desk trading institusional, membawa riset masing-masing dan mengambil keputusan final portofolio Bot Management untuk memaksimalkan profit bersih:
+- News Scout AI: membawa sentimen berita ({news_digest.get('sentiment')} skor {news_digest.get('score')}: {news_digest.get('headline')}) + suhu on-chain makro ({macro_onchain.get('summary')}) + BTC Regime ({btc_regime.get('summary', 'Normal')}) & kandidat pasar Indodax.
+- Quant Researcher AI: menentukan strategi optimal ("Gemini AI" untuk AI Autonomous proaktif tiap 15m, atau MA Crossover / RSI Breakout / Bollinger Bands / Grid Trading), TP/SL realistis (TP >= 2.5% agar menang fee Indodax), dan hindari menyalakan use_macro_trend=true untuk strategi pantulan (RSI Breakout / Bollinger Bands) agar sinyal pantulan tidak saling membatalkan!
 - Risk Officer AI: menilai mana koin yang lesu sementara (NONAKTIFKAN), mana yang buruk/berbahaya (HAPUS permanen), memperhatikan sinyal DEX buy/sell on-chain agar tidak melawan arus whale, mengaktifkan Trailing Stop / Whale Radar / DCA secara tepat, serta melarang penyentuhan koin yang sedang HOLD posisi.
 - Per-Coin Execution Specialists: menetapkan target harga beli optimal ("target_buy_price" dalam Rupiah, rentang -3% s/d +0.3% dari harga saat ini).
 - AI Fund Manager: pemimpin rapat yang menetapkan kuota maksimal {max_active_coins} koin aktif, alokasi modal UNIK per koin ("buy_amount" & "allocation_reason") sesuai profil likuiditas/risiko/win rate tiap koin, notulen rapat, serta Usulan War Room berbasis AI.
 
-KONDISI ON-CHAIN MAKRO (READ-ONLY BLOCKCHAIN, EKSEKUSI TETAP INDODAX):
+KONDISI ON-CHAIN MAKRO & BTC REGIME (READ-ONLY BLOCKCHAIN, EKSEKUSI TETAP INDODAX):
 - {macro_onchain.get('summary', 'Netral')}
+- {btc_regime.get('summary', 'Normal')}
 
 KONDISI SALDO & HISTORI PORTOFOLIO DB:
 - Saldo IDR Tersedia: Rp {idr_balance:,.0f}
+- Jumlah Koin Aktif Saat Ini: {current_active_count} / {max_active_coins} (Minimal target aktif jika saldo cukup: {target_min_active} koin)
 - Kapasitas Slot Modal Nyata Saat Ini: {affordable_slots} koin (batas minimum bursa Indodax Rp {min_buy_idr:,.0f}/order)
 - Rentang Modal Dinamis Per Koin (Adaptif Cerdas): Rp {min_buy_idr:,.0f} s/d Rp {max_buy_idr:,.0f}
 - Maksimal Koin Watchlist Aktif: {max_active_coins}
@@ -1284,15 +1339,16 @@ KANDIDAT MARKET INDODAX TERATAS:
 
 ATURAN WAJIB:
 1. Koin dengan "is_protected_holding": true DILARANG dimasukkan ke deactivate_coins atau delete_coins!
-2. Klasifikasikan dengan tegas:
-   - Koin BAGUS -> add_coins (jika belum ada/masih nonaktif) atau reconfigure_coins (optimalkan parameter Bot Management-nya).
+2. WAJIB AKTIFKAN PELUANG: Jika jumlah koin aktif saat ini < {target_min_active} dan saldo IDR >= Rp {min_buy_idr:,.0f} (serta BTC tidak sedang DUMP parah), AI Fund Manager WAJIB mengaktifkan minimal 1 hingga {target_min_active} koin terbaik lewat "add_coins" (atau "reconfigure_coins" dengan "activate": true untuk koin nonaktif yang potensial) agar desk trading aktif memantau dan mengeksekusi peluang profit!
+3. Klasifikasikan dengan tegas:
+   - Koin BAGUS -> add_coins (jika belum ada/masih nonaktif) atau reconfigure_coins (optimalkan parameter Bot Management-nya, sertakan "activate": true).
    - Koin TENGAH-TENGAH / konsolidasi / kurang momentum sementara -> deactivate_coins (nonaktifkan sementara).
    - Koin BURUK / histori rugi kronis / tidak prospektif -> delete_coins (hapus permanen).
-3. Alokasi Modal Dinamis Per Koin:
+4. Alokasi Modal Dinamis Per Koin:
    - Jangan menyamakan modal semua koin secara kaku! Koin kuat/likuid (win rate baik) beri porsi lebih besar; altcoin berisiko beri porsi lebih kecil dalam rentang Rp {min_buy_idr:,.0f} - Rp {max_buy_idr:,.0f}.
    - Jika Kapasitas Slot Modal == 1 (saldo kecil), alokasikan hingga Rp {max_buy_idr:,.0f} untuk koin kandidat terkuat.
-4. Setiap koin di add_coins dan reconfigure_coins wajib menyertakan:
-   strategy, buy_amount, allocation_reason, take_profit_pct, stop_loss_pct, target_buy_price, target_buy_reason, use_trailing_stop, trailing_stop_pct, use_dca, dca_max_orders, dca_step_pct, use_macro_trend, use_whale_radar, use_trailing_buy, trailing_buy_pct, use_autotune, reason.
+5. Setiap koin di add_coins dan reconfigure_coins wajib menyertakan:
+   strategy, buy_amount, allocation_reason, take_profit_pct, stop_loss_pct, target_buy_price, target_buy_reason, use_trailing_stop, trailing_stop_pct, use_dca, dca_max_orders, dca_step_pct, use_macro_trend, use_whale_radar, use_trailing_buy, trailing_buy_pct, use_autotune, activate, reason.
 
 BALAS HANYA JSON VALID TANPA MARKDOWN:
 {{
@@ -1300,19 +1356,42 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
   "news_brief": "Temuan utama News Scout AI max 1 kalimat.",
   "quant_brief": "Rekomendasi strategi Quant Researcher AI max 1 kalimat.",
   "risk_brief": "Catatan mitigasi Risk Officer AI max 1 kalimat.",
-  "add_coins": [],
+  "add_coins": [
+    {{
+      "symbol": "{sample_sym}",
+      "strategy": "Gemini AI",
+      "buy_amount": {sample_amt},
+      "allocation_reason": "Likuiditas utama & momentum teknikal sehat.",
+      "take_profit_pct": 4.5,
+      "stop_loss_pct": 3.0,
+      "target_buy_price": {sample_price},
+      "target_buy_reason": "Level bid optimal di bawah harga saat ini.",
+      "use_trailing_stop": true,
+      "trailing_stop_pct": 2.0,
+      "use_dca": false,
+      "dca_max_orders": 2,
+      "dca_step_pct": 3.0,
+      "use_macro_trend": false,
+      "use_whale_radar": true,
+      "use_trailing_buy": false,
+      "trailing_buy_pct": 1.0,
+      "use_autotune": true,
+      "activate": true,
+      "reason": "Kandidat terkuat dari riset pasar & on-chain."
+    }}
+  ],
   "reconfigure_coins": [],
   "deactivate_coins": [],
   "delete_coins": [],
   "war_room_recommendations": [
     {{
-      "symbol": "BTC/IDR",
+      "symbol": "{sample_sym}",
       "role": "Quant Researcher AI",
       "action_type": "apply_ai_config",
       "severity": "medium",
       "title": "Judul singkat usulan AI",
       "summary": "Penjelasan riset mengapa tindakan ini disarankan.",
-      "params": {{"strategy": "MA Crossover", "take_profit_pct": 5.0, "stop_loss_pct": 3.0}}
+      "params": {{"strategy": "Gemini AI", "take_profit_pct": 4.5, "stop_loss_pct": 3.0}}
     }}
   ]
 }}
@@ -1337,8 +1416,8 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             prompt,
             model_name=ai_config.get("model", "gemini-2.5-flash"),
             ai_config=ai_config,
-            timeout=28,
-            max_retries=1,
+            timeout=45,
+            max_retries=2,
         )
         parsed = json.loads(_strip_json_wrappers(raw))
         report["used_ai"] = True
@@ -1347,7 +1426,30 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
         report["quant_brief"] = str(parsed.get("quant_brief") or report["quant_brief"]).strip()
         report["risk_brief"] = str(parsed.get("risk_brief") or report["risk_brief"]).strip()
     except Exception as e:
-        logging.warning(f"[{user_id}] Rapat Riset AI fallback: {e}")
+        err_short = str(e)[:180]
+        logging.warning(f"[{user_id}] Rapat Riset AI fallback: {err_short}")
+        report["meeting_minutes"] = f"Rapat Riset AI memakai mode aman fallback karena gangguan LLM: {err_short}"
+        upsert_agent_state(
+            db_session,
+            user_id=user_id,
+            agent_id="ops_engineer",
+            symbol="PORTFOLIO",
+            role="Ops Engineer",
+            state="alert",
+            action="MEETING_FALLBACK",
+            confidence=50,
+            position_size_mult=1.0,
+            headline=f"Rapat Riset AI fallback: {err_short}",
+            commit=False,
+        )
+        db_session.add(
+            Notification(
+                user_id=user_id,
+                message=f"[Rapat Riset AI Fallback] Gagal memanggil LLM ({err_short}).",
+                type="warning",
+            )
+        )
+        db_session.commit()
         return report
 
     def _norm_sym(s: str) -> str:
@@ -1421,7 +1523,8 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             db_session.delete(old_spec)
         report["deleted"].append({"symbol": sym, "reason": reason})
 
-    # 3. RECONFIGURE (Atur Bot Management koin aktif)
+    # 3. RECONFIGURE (Atur Bot Management & aktifkan kembali jika disetujui)
+    active_count = sum(1 for st in existing_map.values() if st.is_active == 1)
     configured_for_spec = []
     for item in (parsed.get("reconfigure_coins") or []):
         if not isinstance(item, dict):
@@ -1444,6 +1547,13 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
                 "note": "Sedang pegang posisi: hanya proteksi risiko diperbarui (parameter inti aman).",
             })
         else:
+            activated_now = False
+            if st.is_active == 0 and item.get("activate", True) and active_count < max_active_coins:
+                st.is_active = 1
+                st.signal = "HOLD"
+                st.entry_price = 0.0
+                active_count += 1
+                activated_now = True
             st.strategy = params["strategy"]
             st.buy_amount = params["buy_amount"]
             st.take_profit_pct = params["take_profit_pct"]
@@ -1465,12 +1575,12 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
                 "sl_pct": params["stop_loss_pct"],
                 "buy_amount": params["buy_amount"],
                 "target_buy_price": params["target_buy_price"],
+                "activated": activated_now,
                 "reason": params["reason"],
             })
         configured_for_spec.append((sym, params))
 
     # 4. ADD (Tambah / aktifkan koin bagus hingga batas kuota)
-    active_count = sum(1 for st in existing_map.values() if st.is_active == 1)
     for item in (parsed.get("add_coins") or []):
         if not isinstance(item, dict):
             continue
@@ -1518,6 +1628,69 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             "reason": params["reason"],
         })
         configured_for_spec.append((sym, params))
+
+    # 4B. SAFETY NET: Jika masih 0 koin aktif padahal saldo & kandidat siap, aktifkan kandidat terkuat
+    if (
+        active_count == 0
+        and report["used_ai"]
+        and market_candidates
+        and idr_balance >= INDODAX_MIN_ORDER_IDR
+        and not btc_regime.get("block_altcoin_buy")
+    ):
+        pick = market_candidates[0]
+        sym = pick["symbol"]
+        default_amt = round(max(min_buy_idr, min(max_buy_idr, round(idr_balance * 0.45, 0))), 0)
+        params = _sanitize_coin_params({
+            "symbol": sym,
+            "strategy": "Gemini AI",
+            "buy_amount": default_amt,
+            "allocation_reason": "Auto-aktivasi kandidat terkuat agar desk aktif berdagang.",
+            "take_profit_pct": 4.0,
+            "stop_loss_pct": 3.0,
+            "use_trailing_stop": True,
+            "trailing_stop_pct": 2.0,
+            "use_dca": False,
+            "use_macro_trend": False,
+            "use_whale_radar": True,
+            "use_trailing_buy": False,
+            "use_autotune": True,
+            "target_buy_price": float(pick.get("price") or 0.0) * 0.998,
+            "target_buy_reason": "Safety net bid 0.2% di bawah pasar.",
+            "reason": "Safety net Fund Manager: tidak boleh ada 0 koin aktif saat saldo tersedia.",
+        }, sym)
+        st = existing_map.get(sym)
+        if st:
+            st.is_active = 1
+            st.signal = "HOLD"
+            st.entry_price = 0.0
+        else:
+            st = BotState(user_id=user_id, symbol=sym, is_active=1, signal="HOLD", mode="AUTO")
+            db_session.add(st)
+            existing_map[sym] = st
+        st.strategy = params["strategy"]
+        st.buy_amount = params["buy_amount"]
+        st.take_profit_pct = params["take_profit_pct"]
+        st.stop_loss_pct = params["stop_loss_pct"]
+        st.use_trailing_stop = params["use_trailing_stop"]
+        st.trailing_stop_pct = params["trailing_stop_pct"]
+        st.use_dca = params["use_dca"]
+        st.dca_max_orders = params["dca_max_orders"]
+        st.dca_step_pct = params["dca_step_pct"]
+        st.use_macro_trend = params["use_macro_trend"]
+        st.use_whale_radar = params["use_whale_radar"]
+        st.use_trailing_buy = params["use_trailing_buy"]
+        st.trailing_buy_pct = params["trailing_buy_pct"]
+        st.use_autotune = params["use_autotune"]
+        active_count += 1
+        report["added"].append({
+            "symbol": sym,
+            "strategy": params["strategy"],
+            "buy_amount": params["buy_amount"],
+            "target_buy_price": params["target_buy_price"],
+            "reason": params["reason"],
+        })
+        configured_for_spec.append((sym, params))
+        report["meeting_minutes"] += f" [Auto-Safety] {sym} diaktifkan sebagai desk utama."
 
     # Sinkronkan target harga beli & konfigurasi ke masing-masing Coin Execution Specialist
     for sym, params in configured_for_spec:

@@ -66,8 +66,30 @@ pending_buy_order_times = {}
 pending_sell_order_times = {}
 pending_sell_meta = {}
 coin_entry_fee_pct = {}
+last_buy_skip_log_times = {}
+last_user_zero_coin_curate = {}
 news_ai_lock = threading.Lock()
 latest_news = []
+
+
+def _is_coin_in_cooldown(db_session, user_id: str, symbol_indodax: str, mem_key: str) -> bool:
+    """Cek cooldown pasca-SELL di RAM maupun TradeHistory DB."""
+    cooldown_sec = COOLDOWN_HOURS * 3600
+    if (time.time() - last_sell_times.get(mem_key, 0.0)) < cooldown_sec:
+        return True
+    last_sell_record = (
+        db_session.query(TradeHistory)
+        .filter_by(user_id=user_id, symbol=symbol_indodax, action="SELL")
+        .order_by(TradeHistory.timestamp.desc())
+        .first()
+    )
+    if last_sell_record and last_sell_record.timestamp:
+        now_wib = get_wib_time().replace(tzinfo=None)
+        last_ts = last_sell_record.timestamp.replace(tzinfo=None)
+        db_elapsed = (now_wib - last_ts).total_seconds()
+        if 0 <= db_elapsed < cooldown_sec:
+            return True
+    return False
 
 
 def _finalize_sell_record(
@@ -323,14 +345,17 @@ def process_coin_for_user(user_id, symbol_indodax):
             signal = strategy.analyze(df)
         
         # ==== PHASE 1: MACRO TREND FILTER (4H) ====
-        if signal == "BUY" and getattr(state, 'use_macro_trend', 0) == 1:
+        macro_4h_bearish = False
+        if signal == "BUY" or autonomy_cfg["ai_autonomous_enabled"]:
             try:
                 df_4h = indodax_executor.fetch_hidden_ohlcv(api_symbol, tf="240", limit=60)
                 if not df_4h.empty and len(df_4h) >= 50:
                     sma_50_4h = df_4h['close'].rolling(window=50).mean().iloc[-1]
                     if current_price_idr < sma_50_4h:
-                        logging.warning(f"[{user_id}] [{symbol_indodax}] Tren Makro Bearish. Sinyal BUY dibatalkan (Fakeout dicegah)!")
-                        signal = "HOLD"
+                        macro_4h_bearish = True
+                        if signal == "BUY" and getattr(state, 'use_macro_trend', 0) == 1:
+                            logging.warning(f"[{user_id}] [{symbol_indodax}] Tren Makro Bearish. Sinyal BUY dibatalkan (Fakeout dicegah)!")
+                            signal = "HOLD"
             except Exception as e:
                 pass
                 
@@ -476,34 +501,33 @@ def process_coin_for_user(user_id, symbol_indodax):
         
         # Cooldown Logic (RAM + Database agar tahan restart container)
         if signal == "BUY":
-            cooldown_sec = COOLDOWN_HOURS * 3600
-            in_cooldown = (time.time() - last_sell_times[mem_key]) < cooldown_sec
-            if not in_cooldown:
-                last_sell_record = (
-                    db_session.query(TradeHistory)
-                    .filter_by(user_id=user_id, symbol=symbol_indodax, action="SELL")
-                    .order_by(TradeHistory.timestamp.desc())
-                    .first()
-                )
-                if last_sell_record and last_sell_record.timestamp:
-                    now_wib = get_wib_time().replace(tzinfo=None)
-                    last_ts = last_sell_record.timestamp.replace(tzinfo=None)
-                    db_elapsed = (now_wib - last_ts).total_seconds()
-                    if 0 <= db_elapsed < cooldown_sec:
-                        in_cooldown = True
-            if in_cooldown:
+            if _is_coin_in_cooldown(db_session, user_id, symbol_indodax, mem_key):
                 logging.info(f"[{user_id}] [{symbol_indodax}] Sinyal BUY ditahan (masa cooldown aktif).")
                 signal = "HOLD"
 
-        # ==== MULTI-AGENT AI COMMITTEE & FUND MANAGER GATEKEEPER ====
+        # ==== MULTI-AGENT AI COMMITTEE & FUND MANAGER GATEKEEPER (PROAKTIF) ====
         effective_buy_amount = coin_buy_amount
         committee = None
         if autonomy_cfg["ai_autonomous_enabled"]:
-            committee_due = (time.time() - last_committee_times.get(mem_key, 0.0)) >= 1800
+            candle_move_pct = 0.0
+            if len(df) >= 3 and float(df.iloc[-3]['close'] or 0.0) > 0:
+                last_c = float(df.iloc[-2]['close'])
+                prev_c = float(df.iloc[-3]['close'])
+                candle_move_pct = abs((last_c - prev_c) / prev_c * 100.0)
+            cur_unrealized_pnl = ((current_price_idr - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+            since_last_comm = time.time() - last_committee_times.get(mem_key, 0.0)
+            committee_due = (last_committee_times.get(mem_key, 0.0) == 0.0) or (since_last_comm >= 600)
+            event_triggered = (since_last_comm >= 180) and (
+                candle_move_pct >= 1.2
+                or rsi_val <= 38.0
+                or rsi_val >= 68.0
+                or (entry_price > 0 and (cur_unrealized_pnl >= 1.8 or cur_unrealized_pnl <= -2.0))
+            )
             should_consult_committee = (
                 signal == "BUY"
                 or (signal == "SELL" and not is_hard_risk_exit)
                 or committee_due
+                or event_triggered
             )
             if should_consult_committee:
                 committee = evaluate_coin_committee_ai(
@@ -521,11 +545,14 @@ def process_coin_for_user(user_id, symbol_indodax):
                     user_ai_config,
                     autonomy_cfg,
                     btc_regime=btc_regime,
+                    macro_4h_bearish=macro_4h_bearish,
                 )
                 last_committee_times[mem_key] = time.time()
                 if committee.get("used_ai"):
                     state.mixa_insight = committee["strategist_headline"]
                     if not is_hard_risk_exit:
+                        min_conf_req = int(autonomy_cfg.get("ai_min_confidence", 60))
+                        has_open_pos_now = (float(state.entry_price or 0.0) > 0.0)
                         if signal == "BUY":
                             if committee["fund_manager_decision"] == "VETO" or committee["final_signal"] != "BUY":
                                 logging.warning(
@@ -535,6 +562,30 @@ def process_coin_for_user(user_id, symbol_indodax):
                             else:
                                 mult = float(committee.get("position_size_mult", 1.0) or 1.0)
                                 effective_buy_amount = max(INDODAX_MIN_ORDER_IDR, round(coin_buy_amount * max(0.5, min(1.25, mult)), 0))
+                        elif signal == "HOLD" and not has_open_pos_now:
+                            if (
+                                committee["fund_manager_decision"] == "APPROVE"
+                                and committee["final_signal"] == "BUY"
+                                and committee.get("risk_verdict") != "VETO"
+                                and int(committee.get("confidence", 0)) >= min_conf_req
+                            ):
+                                if not _is_coin_in_cooldown(db_session, user_id, symbol_indodax, mem_key):
+                                    signal = "BUY"
+                                    mult = float(committee.get("position_size_mult", 1.0) or 1.0)
+                                    effective_buy_amount = max(INDODAX_MIN_ORDER_IDR, round(coin_buy_amount * max(0.5, min(1.25, mult)), 0))
+                                    logging.info(
+                                        f"[{user_id}] [{symbol_indodax}] [AI-INITIATED BUY] Conf {committee['confidence']}%: {committee['fund_manager_headline']}"
+                                    )
+                        elif signal == "HOLD" and has_open_pos_now:
+                            if (
+                                committee["fund_manager_decision"] == "APPROVE"
+                                and committee["final_signal"] == "SELL"
+                                and int(committee.get("confidence", 0)) >= min_conf_req
+                            ):
+                                signal = "SELL"
+                                logging.info(
+                                    f"[{user_id}] [{symbol_indodax}] [AI-PROACTIVE SELL] Conf {committee['confidence']}%: {committee['fund_manager_headline']}"
+                                )
                         elif signal == "SELL" and committee["fund_manager_decision"] == "VETO" and committee["final_signal"] == "HOLD":
                             logging.info(
                                 f"[{user_id}] [{symbol_indodax}] AI FUND MANAGER tahan SELL diskresioner: {committee['fund_manager_headline']}"
@@ -646,6 +697,7 @@ def process_coin_for_user(user_id, symbol_indodax):
             if not indodax_executor.has_open_orders(symbol_indodax):
                 state.entry_price, state.highest_price_since_buy, state.last_buy_time, state.total_idr_invested, state.dca_completed_orders = 0.0, 0.0, 0.0, 0.0, 0
                 coin_entry_fee_pct.pop(mem_key, None)
+                last_signals[mem_key] = "HOLD"
                 db_session.commit()
 
         # Batalkan Limit Order BUY yang belum terisi jika kedaluwarsa (>=30 menit) atau sinyal berubah SELL
@@ -653,6 +705,7 @@ def process_coin_for_user(user_id, symbol_indodax):
             if (time.time() - pending_buy_order_times[mem_key] >= 1800) or signal == "SELL":
                 indodax_executor.cancel_all_open_orders(symbol_indodax)
                 pending_buy_order_times.pop(mem_key, None)
+                last_signals[mem_key] = "HOLD"
 
         if signal == "BUY" and last_signals[mem_key] != "BUY":
             if not DRY_RUN and idr_bal >= INDODAX_MIN_ORDER_IDR:
@@ -712,7 +765,11 @@ def process_coin_for_user(user_id, symbol_indodax):
                         bal_details = post_details
                         balances_ok = True
             else:
-                last_signals[mem_key] = "BUY" # Bungkam agar tidak spam API
+                if time.time() - last_buy_skip_log_times.get(mem_key, 0.0) >= 900:
+                    logging.info(
+                        f"[{user_id}] [{symbol_indodax}] BUY ditunda sementara: saldo IDR Rp {idr_bal:,.0f} < target Rp {effective_buy_amount:,.0f} (min Rp {INDODAX_MIN_ORDER_IDR:,.0f})."
+                    )
+                    last_buy_skip_log_times[mem_key] = time.time()
                 
         elif signal == "SELL" and last_signals[mem_key] != "SELL" and not skip_sell_execution:
             if estimated_value_idr >= 10000 or DRY_RUN:
@@ -824,6 +881,48 @@ def process_coin_for_user(user_id, symbol_indodax):
     finally:
         db_session.close()
 
+def _run_curate_for_users(db_sess, candidate_uids: set, top_volume: list, dummy_executor):
+    """Jalankan Rapat Riset AI & Auto-Screener untuk user yang memenuhi syarat akses dan konfigurasi."""
+    from database import User, get_wib_time
+    now = get_wib_time()
+    for user_id in candidate_uids:
+        auto_sc_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="AUTO_SCREENER_ENABLED").first()
+        auto_sc_on = bool(auto_sc_conf and (auto_sc_conf.value or "").strip().lower() in ("true", "1"))
+        autonomy_cfg = load_user_autonomy_config(db_sess, user_id)
+        ai_curate_on = autonomy_cfg["ai_autonomous_enabled"] and autonomy_cfg["ai_portfolio_manager_enabled"]
+        if not (auto_sc_on or ai_curate_on):
+            continue
+
+        max_c_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="MAX_ACTIVE_COINS").first()
+        max_coins = int(max_c_conf.value) if max_c_conf and max_c_conf.value else 5
+
+        has_access = False
+        if user_id == "admin@mixa.ai":
+            has_access = True
+        else:
+            user_db = db_sess.query(User).filter_by(email=user_id).first()
+            if user_db:
+                if user_db.subscription_ends_at and user_db.subscription_ends_at > now:
+                    has_access = True
+                elif user_db.trial_ends_at and user_db.trial_ends_at > now:
+                    has_access = True
+
+        if has_access:
+            api_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
+            sec_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
+            if api_conf and sec_conf and api_conf.value and sec_conf.value:
+                user_executor = IndodaxHandler(api_key=api_conf.value, secret_key=sec_conf.value, dry_run=DRY_RUN)
+                run_auto_screener_for_user(
+                    user_id,
+                    user_executor,
+                    db_sess,
+                    top_volume,
+                    max_coins,
+                    mixa=mixa,
+                    latest_news=latest_news,
+                )
+
+
 def main():
     global Session, mixa, notifier, scraper, COOLDOWN_HOURS, DRY_RUN, status_mode, latest_news
     
@@ -854,57 +953,44 @@ def main():
                 latest_news = scraper.fetch_latest_news(limit=5)
                 last_news_time = current_time
                 
-            if current_time - last_screener_time > 3600:
-                logging.info("--- [GLOBAL SCREENER & AI CURATOR] Memulai Evaluasi Portofolio Otomatis ---")
+            if current_time - last_screener_time > 1800:
+                logging.info("--- [GLOBAL SCREENER & AI CURATOR] Memulai Evaluasi Portofolio Otomatis (30m) ---")
                 top_volume = fetch_trending_tickers(dummy_executor)
                 if top_volume:
                     db_sess = Session()
                     try:
-                        from database import User, get_wib_time
-                        now = get_wib_time()
-                        # Kumpulkan seluruh user yang mengaktifkan Auto-Screener atau AI Portfolio Manager
                         api_key_rows = db_sess.query(AppConfig).filter_by(key="INDODAX_API_KEY").all()
                         screener_rows = db_sess.query(AppConfig).filter_by(key="AUTO_SCREENER_ENABLED", value="True").all()
                         candidate_uids = {r.user_id for r in api_key_rows if (r.value or "").strip()} | {r.user_id for r in screener_rows}
-                        for user_id in candidate_uids:
-                            auto_sc_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="AUTO_SCREENER_ENABLED").first()
-                            auto_sc_on = bool(auto_sc_conf and (auto_sc_conf.value or "").strip().lower() in ("true", "1"))
-                            autonomy_cfg = load_user_autonomy_config(db_sess, user_id)
-                            ai_curate_on = autonomy_cfg["ai_autonomous_enabled"] and autonomy_cfg["ai_portfolio_manager_enabled"]
-                            if not (auto_sc_on or ai_curate_on):
-                                continue
-
-                            max_c_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="MAX_ACTIVE_COINS").first()
-                            max_coins = int(max_c_conf.value) if max_c_conf and max_c_conf.value else 5
-
-                            has_access = False
-                            if user_id == "admin@mixa.ai":
-                                has_access = True
-                            else:
-                                user_db = db_sess.query(User).filter_by(email=user_id).first()
-                                if user_db:
-                                    if user_db.subscription_ends_at and user_db.subscription_ends_at > now: has_access = True
-                                    elif user_db.trial_ends_at and user_db.trial_ends_at > now: has_access = True
-
-                            if has_access:
-                                api_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
-                                sec_conf = db_sess.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
-                                if api_conf and sec_conf and api_conf.value and sec_conf.value:
-                                    user_executor = IndodaxHandler(api_key=api_conf.value, secret_key=sec_conf.value, dry_run=DRY_RUN)
-                                    run_auto_screener_for_user(
-                                        user_id,
-                                        user_executor,
-                                        db_sess,
-                                        top_volume,
-                                        max_coins,
-                                        mixa=mixa,
-                                        latest_news=latest_news,
-                                    )
+                        _run_curate_for_users(db_sess, candidate_uids, top_volume, dummy_executor)
                     except Exception as e:
                         logging.error(f"Screener Error: {e}")
                     finally:
                         db_sess.close()
                 last_screener_time = current_time
+            else:
+                # Urgent Check: aktifkan koin segera bila ada user eligible dengan 0 koin aktif (cooldown 10m)
+                zero_db = Session()
+                try:
+                    api_key_rows = zero_db.query(AppConfig).filter_by(key="INDODAX_API_KEY").all()
+                    all_uids = {r.user_id for r in api_key_rows if (r.value or "").strip()}
+                    urgent_uids = set()
+                    for uid in all_uids:
+                        if current_time - last_user_zero_coin_curate.get(uid, 0.0) < 600:
+                            continue
+                        if zero_db.query(BotState).filter_by(user_id=uid, is_active=1).count() == 0:
+                            urgent_uids.add(uid)
+                    if urgent_uids:
+                        logging.info(f"--- [URGENT 0-COIN AI MEETING] Memicu rapat aktivasi segera untuk: {sorted(urgent_uids)} ---")
+                        for uid in urgent_uids:
+                            last_user_zero_coin_curate[uid] = current_time
+                        top_volume_urgent = fetch_trending_tickers(dummy_executor)
+                        if top_volume_urgent:
+                            _run_curate_for_users(zero_db, urgent_uids, top_volume_urgent, dummy_executor)
+                except Exception as urgent_err:
+                    logging.error(f"Urgent Zero-Coin Check Error: {urgent_err}")
+                finally:
+                    zero_db.close()
                 
             db_session = Session()
             try:
