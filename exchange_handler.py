@@ -20,6 +20,170 @@ _BALANCE_CACHE = {}
 _TICKERS_CACHE = {"ts": 0.0, "prices": {}}
 _TICKERS_LOCK = threading.Lock()
 
+INDODAX_MAKER_FEE_PCT = 0.22
+INDODAX_TAKER_FEE_PCT = 0.35
+_BTC_REGIME_CACHE = {"ts": 0.0, "data": None}
+_BTC_REGIME_LOCK = threading.Lock()
+
+
+def compute_net_realized_pnl_pct(
+    entry_price: float,
+    exit_price: float,
+    buy_fee_pct: float = INDODAX_TAKER_FEE_PCT,
+    sell_fee_pct: float = INDODAX_TAKER_FEE_PCT,
+) -> dict:
+    """Hitung Gross & Net-of-Fee Realized PnL (%) setelah biaya Maker/Taker Indodax."""
+    ep = float(entry_price or 0.0)
+    xp = float(exit_price or 0.0)
+    b_fee = max(0.0, float(buy_fee_pct or 0.0))
+    s_fee = max(0.0, float(sell_fee_pct or 0.0))
+    if ep <= 0 or xp <= 0:
+        return {"gross_pnl_pct": 0.0, "net_pnl_pct": 0.0, "fee_pct": round(b_fee + s_fee, 3)}
+    gross = ((xp - ep) / ep) * 100.0
+    eff_buy = ep * (1.0 + b_fee / 100.0)
+    eff_sell = xp * (1.0 - s_fee / 100.0)
+    net = ((eff_sell - eff_buy) / eff_buy) * 100.0
+    return {
+        "gross_pnl_pct": round(gross, 2),
+        "net_pnl_pct": round(net, 2),
+        "fee_pct": round(b_fee + s_fee, 2),
+    }
+
+
+def extract_indodax_fill_metadata(
+    order: dict,
+    side: str,
+    base_coin: str,
+    fallback_price: float,
+    amount_idr: float = 0.0,
+    amount_base: float = 0.0,
+    order_mode: str = "maker",
+) -> dict:
+    """Ekstrak harga fill aktual, fee IDR, dan status terisi penuh/resting dari response order Indodax."""
+    ret = (
+        order.get("return")
+        if isinstance(order, dict) and isinstance(order.get("return"), dict)
+        else (order if isinstance(order, dict) else {})
+    )
+    base_l = (base_coin or "").lower()
+    fee_idr = float(ret.get("fee") or 0.0)
+    order_id = str(ret.get("order_id") or "")
+    fee_pct = INDODAX_MAKER_FEE_PCT if "maker" in (order_mode or "") else INDODAX_TAKER_FEE_PCT
+
+    if (side or "").lower() == "buy":
+        receive_base = float(ret.get(f"receive_{base_l}") or 0.0)
+        spend_rp = float(ret.get("spend_rp") or 0.0)
+        remain_rp = float(ret.get("remain_rp") or 0.0) if "remain_rp" in ret else 0.0
+        actual_fill_price = (spend_rp / receive_base) if (receive_base > 0 and spend_rp > 0) else float(fallback_price or 0.0)
+        is_fully_filled = (remain_rp <= 1000.0) if ("remain_rp" in ret) else True
+        return {
+            "actual_fill_price": round(actual_fill_price, 6),
+            "fee_idr": fee_idr,
+            "estimated_fee_pct": fee_pct,
+            "is_fully_filled": is_fully_filled,
+            "remain_rp": remain_rp,
+            "order_id": order_id,
+            "order_mode": order_mode,
+        }
+
+    receive_rp = float(ret.get("receive_rp") or 0.0)
+    remain_key = f"remain_{base_l}"
+    remain_base = float(ret.get(remain_key) or 0.0) if remain_key in ret else 0.0
+    sold_base = float(ret.get(f"sold_{base_l}") or 0.0)
+    if sold_base <= 0 and amount_base > 0 and remain_key in ret:
+        sold_base = max(0.0, float(amount_base) - remain_base)
+    actual_fill_price = ((receive_rp + fee_idr) / sold_base) if (receive_rp > 0 and sold_base > 0) else float(fallback_price or 0.0)
+    is_fully_filled = (remain_base <= 1e-9) if (remain_key in ret) else True
+    return {
+        "actual_fill_price": round(actual_fill_price, 6),
+        "fee_idr": fee_idr,
+        "estimated_fee_pct": fee_pct,
+        "is_fully_filled": is_fully_filled,
+        "remain_base": remain_base,
+        "order_id": order_id,
+        "order_mode": order_mode,
+    }
+
+
+def get_btc_regime_status(
+    indodax_executor=None,
+    cache_ttl_sec: float = 180.0,
+    force_refresh: bool = False,
+) -> dict:
+    """Deteksi regime BTC/IDR (1h/4h change & EMA20) dengan cache 3 menit untuk filter risiko altcoin."""
+    now = time.time()
+    if not force_refresh:
+        with _BTC_REGIME_LOCK:
+            cached = _BTC_REGIME_CACHE.get("data")
+            if cached and (now - float(_BTC_REGIME_CACHE.get("ts") or 0.0) < cache_ttl_sec):
+                return dict(cached)
+
+    with _BTC_REGIME_LOCK:
+        now = time.time()
+        if not force_refresh:
+            cached = _BTC_REGIME_CACHE.get("data")
+            if cached and (now - float(_BTC_REGIME_CACHE.get("ts") or 0.0) < cache_ttl_sec):
+                return dict(cached)
+
+        try:
+            executor = indodax_executor if indodax_executor is not None else IndodaxHandler("", "", dry_run=True)
+            df = executor.fetch_hidden_ohlcv("BTCIDR", tf="15", limit=32)
+            if df is not None and not df.empty and len(df) >= 20:
+                last_c = float(df.iloc[-2]["close"])
+                c_1h = float(df.iloc[-6]["close"])
+                c_4h = float(df.iloc[-18]["close"])
+                ema20 = float(df["close"].iloc[:-1].ewm(span=20, adjust=False).mean().iloc[-1])
+
+                chg_1h = ((last_c - c_1h) / c_1h * 100.0) if c_1h > 0 else 0.0
+                chg_4h = ((last_c - c_4h) / c_4h * 100.0) if c_4h > 0 else 0.0
+                ema_dist = ((last_c - ema20) / ema20 * 100.0) if ema20 > 0 else 0.0
+
+                block_alt = False
+                if chg_1h <= -1.5 or chg_4h <= -3.0 or (chg_1h <= -1.0 and ema_dist <= -1.5):
+                    regime = "DUMP"
+                    block_alt = True
+                elif chg_1h <= -0.8 or chg_4h <= -1.8:
+                    regime = "CAUTION"
+                elif chg_1h >= 1.2 or chg_4h >= 2.5:
+                    regime = "PUMP"
+                else:
+                    regime = "NORMAL"
+
+                summary = (
+                    f"BTC {regime} (Rp {last_c:,.0f} | 1j {chg_1h:+.2f}% | 4j {chg_4h:+.2f}% | vs EMA20 {ema_dist:+.2f}%)"
+                    + (" — Altcoin BUY ditahan" if block_alt else "")
+                )
+                result = {
+                    "regime": regime,
+                    "block_altcoin_buy": block_alt,
+                    "btc_price": round(last_c, 0),
+                    "change_1h_pct": round(chg_1h, 2),
+                    "change_4h_pct": round(chg_4h, 2),
+                    "ema20_distance_pct": round(ema_dist, 2),
+                    "summary": summary,
+                    "fetched_at": time.time(),
+                }
+                _BTC_REGIME_CACHE["ts"] = time.time()
+                _BTC_REGIME_CACHE["data"] = dict(result)
+                return result
+        except Exception as e:
+            logging.warning(f"Gagal membaca BTC Regime Filter: {e}")
+
+        stale = _BTC_REGIME_CACHE.get("data")
+        if stale:
+            return dict(stale)
+
+    return {
+        "regime": "UNKNOWN",
+        "block_altcoin_buy": False,
+        "btc_price": 0.0,
+        "change_1h_pct": 0.0,
+        "change_4h_pct": 0.0,
+        "ema20_distance_pct": 0.0,
+        "summary": "BTC regime tidak tersedia (fail-open)",
+        "fetched_at": 0.0,
+    }
+
 
 def _key_hash(api_key: str) -> str:
     return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
@@ -392,23 +556,69 @@ class IndodaxHandler:
             logging.error(f"Error mengambil harga terkini Indodax untuk {symbol}: {e}")
             return 0.0
 
-    def place_buy_order(self, symbol: str, amount_idr: float, limit_price: float = None) -> dict:
-        """Mengeksekusi order Beli Smart Limit Order (menggunakan target_buy_price AI atau +0.3% anti-slippage)."""
-        current_price = float(self.get_current_price(symbol) or 0.0)
-        if limit_price is not None and float(limit_price) > 0:
-            req_limit = float(limit_price)
-            if current_price > 0:
-                buy_price = max(current_price * 0.97, min(current_price * 1.003, req_limit))
-            else:
-                buy_price = req_limit
-        else:
-            buy_price = (current_price * 1.003) if current_price > 0 else 0.0
+    def get_best_bid_ask(self, symbol: str) -> tuple:
+        """Mengambil best_bid dan best_ask Indodax untuk penempatan Smart Maker Order."""
+        pair_id = (symbol or "").replace("/", "_").lower()
+        if pair_id:
+            try:
+                resp = requests.get(f"https://indodax.com/api/ticker/{pair_id}", timeout=6)
+                resp.raise_for_status()
+                ticker = (resp.json() or {}).get("ticker") or {}
+                best_bid = float(ticker.get("buy") or 0.0)
+                best_ask = float(ticker.get("sell") or 0.0)
+                if best_bid > 0 or best_ask > 0:
+                    return (best_bid, best_ask)
+            except Exception:
+                pass
+        try:
+            t = self.exchange.fetch_ticker(symbol)
+            return (float(t.get("bid") or 0.0), float(t.get("ask") or 0.0))
+        except Exception as e:
+            logging.debug(f"Gagal mengambil bid/ask {symbol}: {e}")
+            return (0.0, 0.0)
 
+    def place_buy_order(
+        self,
+        symbol: str,
+        amount_idr: float,
+        limit_price: float = None,
+        prefer_maker: bool = True,
+    ) -> dict:
+        """Mengeksekusi order Beli Smart Maker Order (best_bid / clamped target AI) untuk hemat fee Indodax."""
+        current_price = float(self.get_current_price(symbol) or 0.0)
+        best_bid, best_ask = self.get_best_bid_ask(symbol)
+
+        if prefer_maker:
+            maker_cap = best_bid if best_bid > 0 else (current_price * 0.9995 if current_price > 0 else 0.0)
+            if limit_price is not None and float(limit_price) > 0:
+                req_limit = float(limit_price)
+                if current_price > 0 and maker_cap > 0:
+                    low_floor = min(maker_cap, current_price * 0.97)
+                    buy_price = max(low_floor, min(maker_cap, req_limit))
+                else:
+                    buy_price = req_limit
+            else:
+                buy_price = maker_cap
+            order_mode = "maker"
+        else:
+            buy_price = (best_ask * 1.001) if best_ask > 0 else (current_price * 1.003 if current_price > 0 else 0.0)
+            order_mode = "taker"
+
+        est_fee_pct = INDODAX_MAKER_FEE_PCT if order_mode == "maker" else INDODAX_TAKER_FEE_PCT
         if self.dry_run:
             logging.info(
-                f"[DRY RUN] Eksekusi Beli Smart Limit {symbol} Rp {amount_idr:,.0f} @ Rp {buy_price:,.0f}"
+                f"[DRY RUN] Eksekusi Beli Smart {order_mode.upper()} {symbol} Rp {amount_idr:,.0f} @ Rp {buy_price:,.0f}"
             )
-            return {"status": "dry_run", "side": "buy", "executed_limit_price": round(buy_price, 6)}
+            return {
+                "status": "dry_run",
+                "side": "buy",
+                "executed_limit_price": round(buy_price, 6),
+                "actual_fill_price": round(buy_price, 6),
+                "order_mode": order_mode,
+                "estimated_fee_pct": est_fee_pct,
+                "is_fully_filled": True,
+                "fee_idr": round(float(amount_idr or 0.0) * (est_fee_pct / 100.0), 2),
+            }
 
         try:
             if buy_price <= 0:
@@ -417,6 +627,7 @@ class IndodaxHandler:
             # Gunakan Raw POST Trade untuk menghindari bug intercept parameter CCXT
             market = self.exchange.market(symbol)
             market_id = market['id']
+            base_coin = market.get('base') or symbol.split('/')[0]
             price_str = self.exchange.price_to_precision(symbol, buy_price)
 
             params = {
@@ -427,7 +638,7 @@ class IndodaxHandler:
                 "quote_quantity": str(amount_idr) # V2 format fallback
             }
 
-            logging.info(f"Mengirim Raw POST Trade BUY ke Indodax: {params}")
+            logging.info(f"Mengirim Raw POST Trade BUY ({order_mode}) ke Indodax: {params}")
 
             with _indodax_private_lock(self.api_key):
                 # Call ccxt implicit private endpoint
@@ -438,28 +649,69 @@ class IndodaxHandler:
 
             invalidate_balance_cache(self.api_key)
             if isinstance(order, dict):
-                order["executed_limit_price"] = float(buy_price)
-            logging.info(f"BUY Order Indodax BERHASIL: {order}")
+                meta = extract_indodax_fill_metadata(
+                    order,
+                    side="buy",
+                    base_coin=base_coin,
+                    fallback_price=buy_price,
+                    amount_idr=amount_idr,
+                    order_mode=order_mode,
+                )
+                order["executed_limit_price"] = round(buy_price, 6)
+                order["actual_fill_price"] = meta["actual_fill_price"]
+                order["order_mode"] = meta["order_mode"]
+                order["estimated_fee_pct"] = meta["estimated_fee_pct"]
+                order["is_fully_filled"] = meta["is_fully_filled"]
+                order["fee_idr"] = meta["fee_idr"]
+            logging.info(f"BUY Order Indodax BERHASIL ({order_mode}): {order}")
             return order
         except Exception as e:
             logging.error(f"Order Beli Indodax GAGAL: {e}")
             return {}
 
-    def place_sell_order(self, symbol: str, amount_base: float) -> dict:
-        """Mengeksekusi order Jual dengan pseudo-Market (Limit Order -1% slippage) di Indodax."""
+    def place_sell_order(
+        self,
+        symbol: str,
+        amount_base: float,
+        urgent: bool = False,
+        prefer_maker: bool = True,
+    ) -> dict:
+        """Mengeksekusi order Jual Smart Maker (best_ask) atau Urgent Taker SL (best_bid * 0.997)."""
+        current_price = float(self.get_current_price(symbol) or 0.0)
+        best_bid, best_ask = self.get_best_bid_ask(symbol)
+
+        if urgent or not prefer_maker:
+            sell_price = (best_bid * 0.997) if best_bid > 0 else (current_price * 0.995 if current_price > 0 else 0.0)
+            order_mode = "taker_urgent" if urgent else "taker"
+        else:
+            sell_price = best_ask if best_ask > 0 else (current_price * 1.0005 if current_price > 0 else 0.0)
+            order_mode = "maker"
+
+        est_fee_pct = INDODAX_MAKER_FEE_PCT if order_mode == "maker" else INDODAX_TAKER_FEE_PCT
         if self.dry_run:
-            logging.info(f"[DRY RUN] Eksekusi Jual di Indodax {amount_base} koin {symbol}")
-            return {"status": "dry_run", "side": "sell"}
-            
+            logging.info(
+                f"[DRY RUN] Eksekusi Jual {order_mode.upper()} {amount_base} koin {symbol} @ Rp {sell_price:,.0f}"
+            )
+            return {
+                "status": "dry_run",
+                "side": "sell",
+                "executed_limit_price": round(sell_price, 6),
+                "actual_fill_price": round(sell_price, 6),
+                "order_mode": order_mode,
+                "estimated_fee_pct": est_fee_pct,
+                "is_fully_filled": True,
+                "fee_idr": round(float(amount_base or 0.0) * sell_price * (est_fee_pct / 100.0), 2),
+            }
+
         try:
-            current_price = self.get_current_price(symbol)
-            # Limit Order dengan harga jual -1% agar langsung Match (Pseudo-Market)
-            sell_price = current_price * 0.99
-            
+            if sell_price <= 0:
+                return {}
+
             # Gunakan Raw POST Trade untuk menghindari bug CCXT
             market = self.exchange.market(symbol)
             market_id = market['id']
-            base = market['base'].lower() # e.g., 'btc'
+            base_coin = market.get('base') or symbol.split('/')[0]
+            base = base_coin.lower() # e.g., 'btc'
             
             price_str = self.exchange.price_to_precision(symbol, sell_price)
             amount_str = self.exchange.amount_to_precision(symbol, amount_base)
@@ -472,7 +724,7 @@ class IndodaxHandler:
                 "quote_quantity": str(amount_base * sell_price) # V2 fallback
             }
             
-            logging.info(f"Mengirim Raw POST Trade SELL ke Indodax: {params}")
+            logging.info(f"Mengirim Raw POST Trade SELL ({order_mode}) ke Indodax: {params}")
 
             with _indodax_private_lock(self.api_key):
                 if hasattr(self.exchange, 'private_post_trade'):
@@ -481,7 +733,22 @@ class IndodaxHandler:
                     order = self.exchange.privatePostTrade(params)
 
             invalidate_balance_cache(self.api_key)
-            logging.info(f"SELL Order Indodax BERHASIL: {order}")
+            if isinstance(order, dict):
+                meta = extract_indodax_fill_metadata(
+                    order,
+                    side="sell",
+                    base_coin=base_coin,
+                    fallback_price=sell_price,
+                    amount_base=amount_base,
+                    order_mode=order_mode,
+                )
+                order["executed_limit_price"] = round(sell_price, 6)
+                order["actual_fill_price"] = meta["actual_fill_price"]
+                order["order_mode"] = meta["order_mode"]
+                order["estimated_fee_pct"] = meta["estimated_fee_pct"]
+                order["is_fully_filled"] = meta["is_fully_filled"]
+                order["fee_idr"] = meta["fee_idr"]
+            logging.info(f"SELL Order Indodax BERHASIL ({order_mode}): {order}")
             return order
         except Exception as e:
             logging.error(f"Order Jual Indodax GAGAL: {e}")

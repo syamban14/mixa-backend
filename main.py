@@ -8,7 +8,14 @@ import concurrent.futures
 from datetime import datetime
 from dotenv import load_dotenv
 
-from exchange_handler import IndodaxHandler, build_persisted_balances_payload
+from exchange_handler import (
+    INDODAX_MAKER_FEE_PCT,
+    INDODAX_TAKER_FEE_PCT,
+    IndodaxHandler,
+    build_persisted_balances_payload,
+    compute_net_realized_pnl_pct,
+    get_btc_regime_status,
+)
 from strategy import MovingAverageStrategy, RSIBreakoutStrategy, BollingerBandsStrategy, GridTradingStrategy, compute_rsi
 from database import init_db, BotState, TradeHistory, AppConfig, Notification, AgentCycleState, get_wib_time
 from news_scraper import NewsScraper
@@ -56,8 +63,75 @@ last_news_ai_times = {}
 user_news_digests = {}
 last_rail_notif_times = {}
 pending_buy_order_times = {}
+pending_sell_order_times = {}
+pending_sell_meta = {}
+coin_entry_fee_pct = {}
 news_ai_lock = threading.Lock()
 latest_news = []
+
+
+def _finalize_sell_record(
+    db_session,
+    user_id: str,
+    symbol_indodax: str,
+    koin_utama: str,
+    state,
+    mem_key: str,
+    entry_price: float,
+    exit_price: float,
+    buy_fee_pct: float,
+    sell_fee_pct: float,
+    amount_to_sell: float,
+    strategy_before_sell: str,
+    buy_ts: float,
+    rsi_val: float,
+    news_digest,
+    user_ai_config: dict,
+    mode_tag: str,
+):
+    """Catat realisasi SELL (Net-of-Fee PnL), notifikasi Telegram, reset state, dan refleksi AgentMemory."""
+    pnl_info = compute_net_realized_pnl_pct(entry_price, exit_price, buy_fee_pct, sell_fee_pct)
+    net_pnl = pnl_info["net_pnl_pct"]
+    hold_minutes = max(0.0, (time.time() - buy_ts) / 60.0) if buy_ts > 0 else 0.0
+
+    notifier.send_message(
+        user_id,
+        f"[{user_id}] 🔴 **SINYAL JUAL [{mode_tag}]!**\n"
+        f"Target: {symbol_indodax}\n"
+        f"Harga Exit: Rp {exit_price:,.0f}\n"
+        f"Net-Fee PnL: {net_pnl:+.2f}% (Gross {pnl_info['gross_pnl_pct']:+.2f}%, Fee ~{pnl_info['fee_pct']:.2f}%)",
+    )
+    last_signals[mem_key] = "SELL"
+    state.entry_price, state.highest_price_since_buy, state.last_buy_time, state.total_idr_invested, state.dca_completed_orders = 0.0, 0.0, 0.0, 0.0, 0
+    last_sell_times[mem_key] = time.time()
+    coin_entry_fee_pct.pop(mem_key, None)
+    db_session.add(
+        TradeHistory(
+            user_id=user_id,
+            symbol=symbol_indodax,
+            action="SELL",
+            price=exit_price,
+            nominal=f"{amount_to_sell} {koin_utama}",
+            pnl_pct=net_pnl,
+        )
+    )
+    try:
+        record_post_trade_reflection(
+            mixa,
+            db_session,
+            user_id,
+            symbol_indodax,
+            strategy_before_sell,
+            entry_price,
+            exit_price,
+            net_pnl,
+            rsi_val,
+            hold_minutes,
+            news_digest,
+            user_ai_config,
+        )
+    except Exception as learn_err:
+        logging.warning(f"[{user_id}] [{symbol_indodax}] Gagal mencatat refleksi AI: {learn_err}")
 
 def get_memory_key(user_id, symbol):
     """Menghasilkan kunci unik (User + Koin) untuk memori cache."""
@@ -116,6 +190,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                     except Exception as e:
                         logging.warning(f"[{user_id}] Gagal update News Scout AI: {e}")
         news_digest = user_news_digests.get(user_id)
+        btc_regime = get_btc_regime_status(indodax_executor)
         
         # ==== PHASE 4: AUTOPILOT & QUANT RESEARCHER AI ====
         has_open_position = (state.entry_price or 0.0) > 0
@@ -353,6 +428,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                                     dca_amount,
                                     news_digest,
                                     user_ai_config,
+                                    btc_regime=btc_regime,
                                 )
                                 dca_approved = bool(dca_gate.get("approve", True))
                                 dca_limit_price = dca_gate.get("target_dca_price")
@@ -444,6 +520,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                     news_digest,
                     user_ai_config,
                     autonomy_cfg,
+                    btc_regime=btc_regime,
                 )
                 last_committee_times[mem_key] = time.time()
                 if committee.get("used_ai"):
@@ -469,7 +546,7 @@ def process_coin_for_user(user_id, symbol_indodax):
             max_c_conf = db_session.query(AppConfig).filter_by(user_id=user_id, key="MAX_ACTIVE_COINS").first()
             max_open_pos = int(max_c_conf.value) if max_c_conf and max_c_conf.value else 5
             rails = check_hard_safety_rails(
-                db_session, user_id, symbol_indodax, autonomy_cfg, max_open_positions=max_open_pos
+                db_session, user_id, symbol_indodax, autonomy_cfg, max_open_positions=max_open_pos, btc_regime=btc_regime
             )
             if not rails["allow_buy"]:
                 signal = "HOLD"
@@ -504,13 +581,71 @@ def process_coin_for_user(user_id, symbol_indodax):
         bal_details = indodax_executor.get_balance_details()
         balances_ok = bool(bal_details.get("ok"))
         balances = bal_details.get("free", {}) if balances_ok else {}
+        total_balances = bal_details.get("total", {}) if balances_ok else {}
         idr_bal = float(balances.get('IDR', 0.0) or 0.0)
         asset_bal = float(balances.get(koin_utama, 0.0) or 0.0)
+        total_asset_bal = float(total_balances.get(koin_utama, asset_bal) or asset_bal)
         estimated_value_idr = asset_bal * current_price_idr
-        
-        if balances_ok and estimated_value_idr < 1000 and (state.entry_price or 0.0) > 0:
+        estimated_total_value_idr = total_asset_bal * current_price_idr
+
+        skip_sell_execution = False
+        force_taker_sell = False
+        if mem_key in pending_sell_order_times:
+            has_open_sell = indodax_executor.has_open_orders(symbol_indodax)
+            if balances_ok and estimated_total_value_idr < 10000 and not has_open_sell:
+                meta = pending_sell_meta.pop(mem_key, {})
+                pending_sell_order_times.pop(mem_key, None)
+                _finalize_sell_record(
+                    db_session=db_session,
+                    user_id=user_id,
+                    symbol_indodax=symbol_indodax,
+                    koin_utama=koin_utama,
+                    state=state,
+                    mem_key=mem_key,
+                    entry_price=float(meta.get("entry_price") or state.entry_price or 0.0),
+                    exit_price=float(meta.get("sell_price") or current_price_idr),
+                    buy_fee_pct=float(meta.get("buy_fee_pct", INDODAX_MAKER_FEE_PCT)),
+                    sell_fee_pct=float(meta.get("sell_fee_pct", INDODAX_MAKER_FEE_PCT)),
+                    amount_to_sell=float(meta.get("amount_base") or 0.0),
+                    strategy_before_sell=meta.get("strategy") or state.strategy or "MA Crossover",
+                    buy_ts=float(meta.get("buy_ts") or state.last_buy_time or 0.0),
+                    rsi_val=float(meta.get("rsi_val") or rsi_val),
+                    news_digest=news_digest,
+                    user_ai_config=user_ai_config,
+                    mode_tag="MAKER FILLED",
+                )
+                post_details = indodax_executor.get_balance_details(force_refresh=True)
+                if post_details.get("ok"):
+                    bal_details = post_details
+                    balances_ok = True
+                skip_sell_execution = True
+            else:
+                elapsed_sell = time.time() - pending_sell_order_times[mem_key]
+                cur_ep = float(state.entry_price or 0.0)
+                dropped_to_sl = bool(
+                    is_hard_risk_exit
+                    and cur_ep > 0
+                    and ((current_price_idr - cur_ep) / cur_ep * 100.0) <= -coin_sl_pct
+                )
+                if elapsed_sell >= 300 or dropped_to_sl:
+                    logging.warning(
+                        f"[{user_id}] [{symbol_indodax}] Maker SELL timeout/SL ({elapsed_sell:.0f}s) — fallback ke Urgent Taker SELL."
+                    )
+                    indodax_executor.cancel_all_open_orders(symbol_indodax)
+                    time.sleep(1)
+                    pending_sell_order_times.pop(mem_key, None)
+                    pending_sell_meta.pop(mem_key, None)
+                    signal = "SELL"
+                    is_hard_risk_exit = True
+                    force_taker_sell = True
+                    last_signals[mem_key] = "HOLD"
+                else:
+                    skip_sell_execution = True
+
+        if balances_ok and mem_key not in pending_sell_order_times and estimated_total_value_idr < 1000 and (state.entry_price or 0.0) > 0:
             if not indodax_executor.has_open_orders(symbol_indodax):
                 state.entry_price, state.highest_price_since_buy, state.last_buy_time, state.total_idr_invested, state.dca_completed_orders = 0.0, 0.0, 0.0, 0.0, 0
+                coin_entry_fee_pct.pop(mem_key, None)
                 db_session.commit()
 
         # Batalkan Limit Order BUY yang belum terisi jika kedaluwarsa (>=30 menit) atau sinyal berubah SELL
@@ -548,15 +683,22 @@ def process_coin_for_user(user_id, symbol_indodax):
                     symbol_indodax,
                     effective_buy_amount,
                     limit_price=target_buy_price if target_buy_price > 0 else None,
+                    prefer_maker=True,
                 )
                 if buy_order:
-                    exec_price = float(buy_order.get("executed_limit_price") or 0.0) if isinstance(buy_order, dict) else 0.0
+                    exec_price = float(
+                        buy_order.get("actual_fill_price") or buy_order.get("executed_limit_price") or 0.0
+                    ) if isinstance(buy_order, dict) else 0.0
                     if exec_price <= 0:
                         exec_price = current_price_idr
+                    buy_mode_label = str(buy_order.get("order_mode") or "maker").upper() if isinstance(buy_order, dict) else "MAKER"
+                    coin_entry_fee_pct[mem_key] = float(
+                        buy_order.get("estimated_fee_pct") or INDODAX_MAKER_FEE_PCT
+                    ) if isinstance(buy_order, dict) else INDODAX_MAKER_FEE_PCT
                     pending_buy_order_times[mem_key] = time.time()
                     notifier.send_message(
                         user_id,
-                        f"[{user_id}] 🟢 **SINYAL BELI (SMART LIMIT)!**\nTarget: {symbol_indodax}\nHarga Limit: Rp {exec_price:,.0f}\nNominal: Rp {effective_buy_amount:,.0f}",
+                        f"[{user_id}] 🟢 **SINYAL BELI (SMART {buy_mode_label})!**\nTarget: {symbol_indodax}\nHarga Limit/Fill: Rp {exec_price:,.0f}\nNominal: Rp {effective_buy_amount:,.0f}",
                     )
                     last_signals[mem_key] = "BUY"
                     state.entry_price = exec_price
@@ -572,48 +714,78 @@ def process_coin_for_user(user_id, symbol_indodax):
             else:
                 last_signals[mem_key] = "BUY" # Bungkam agar tidak spam API
                 
-        elif signal == "SELL" and last_signals[mem_key] != "SELL":
+        elif signal == "SELL" and last_signals[mem_key] != "SELL" and not skip_sell_execution:
             if estimated_value_idr >= 10000 or DRY_RUN:
                 indodax_executor.cancel_all_open_orders(symbol_indodax)
                 time.sleep(1)
                 asset_bal = indodax_executor.get_balance(force_refresh=True).get(koin_utama, 0)
-                amount_to_sell = 0.001 if DRY_RUN else asset_bal 
-                
-                if indodax_executor.place_sell_order(symbol_indodax, amount_to_sell):
-                    entry_before_reset = float(state.entry_price or 0.0)
+                amount_to_sell = 0.001 if DRY_RUN else asset_bal
+                entry_before_reset = float(state.entry_price or 0.0)
+                cur_pnl_pct = ((current_price_idr - entry_before_reset) / entry_before_reset * 100.0) if entry_before_reset > 0 else 0.0
+                is_urgent_sl = bool(force_taker_sell or (is_hard_risk_exit and cur_pnl_pct < 0))
+
+                sell_order = indodax_executor.place_sell_order(
+                    symbol_indodax,
+                    amount_to_sell,
+                    urgent=is_urgent_sl,
+                    prefer_maker=not is_urgent_sl,
+                )
+                if sell_order:
                     strategy_before_sell = state.strategy or "MA Crossover"
                     buy_ts_before_reset = float(state.last_buy_time or 0.0)
-                    hold_minutes = max(0.0, (time.time() - buy_ts_before_reset) / 60.0) if buy_ts_before_reset > 0 else 0.0
+                    actual_exit_price = float(
+                        sell_order.get("actual_fill_price") or sell_order.get("executed_limit_price") or 0.0
+                    ) if isinstance(sell_order, dict) else 0.0
+                    if actual_exit_price <= 0:
+                        actual_exit_price = current_price_idr
+                    default_s_fee = INDODAX_TAKER_FEE_PCT if is_urgent_sl else INDODAX_MAKER_FEE_PCT
+                    sell_fee_pct = float(sell_order.get("estimated_fee_pct") or default_s_fee) if isinstance(sell_order, dict) else default_s_fee
+                    buy_fee_pct = float(coin_entry_fee_pct.get(mem_key, INDODAX_TAKER_FEE_PCT))
+                    order_mode = str(
+                        sell_order.get("order_mode") or ("taker_urgent" if is_urgent_sl else "maker")
+                    ).upper() if isinstance(sell_order, dict) else ("TAKER_URGENT" if is_urgent_sl else "MAKER")
+                    is_filled = bool(sell_order.get("is_fully_filled", True)) if isinstance(sell_order, dict) else True
 
-                    realized_pnl = ((current_price_idr - entry_before_reset) / (entry_before_reset or 1.0)) * 100 if entry_before_reset > 0 else 0
-                    notifier.send_message(user_id, f"[{user_id}] 🔴 **SINYAL JUAL!**\nTarget: {symbol_indodax}\nHasil PnL: {realized_pnl:.2f}%")
-                    last_signals[mem_key] = "SELL"
-                    state.entry_price, state.highest_price_since_buy, state.last_buy_time, state.total_idr_invested, state.dca_completed_orders = 0.0, 0.0, 0.0, 0.0, 0
-                    last_sell_times[mem_key] = time.time()
-                    db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="SELL", price=current_price_idr, nominal=f"{amount_to_sell} {koin_utama}", pnl_pct=realized_pnl))
-
-                    # Post-Trade Self-Learning ke AgentMemory DB
-                    try:
-                        record_post_trade_reflection(
-                            mixa,
-                            db_session,
-                            user_id,
-                            symbol_indodax,
-                            strategy_before_sell,
-                            entry_before_reset,
-                            current_price_idr,
-                            realized_pnl,
-                            rsi_val,
-                            hold_minutes,
-                            news_digest,
-                            user_ai_config,
+                    if is_filled or DRY_RUN:
+                        _finalize_sell_record(
+                            db_session=db_session,
+                            user_id=user_id,
+                            symbol_indodax=symbol_indodax,
+                            koin_utama=koin_utama,
+                            state=state,
+                            mem_key=mem_key,
+                            entry_price=entry_before_reset,
+                            exit_price=actual_exit_price,
+                            buy_fee_pct=buy_fee_pct,
+                            sell_fee_pct=sell_fee_pct,
+                            amount_to_sell=amount_to_sell,
+                            strategy_before_sell=strategy_before_sell,
+                            buy_ts=buy_ts_before_reset,
+                            rsi_val=rsi_val,
+                            news_digest=news_digest,
+                            user_ai_config=user_ai_config,
+                            mode_tag=order_mode,
                         )
-                    except Exception as learn_err:
-                        logging.warning(f"[{user_id}] [{symbol_indodax}] Gagal mencatat refleksi AI: {learn_err}")
-                    post_details = indodax_executor.get_balance_details(force_refresh=True)
-                    if post_details.get("ok"):
-                        bal_details = post_details
-                        balances_ok = True
+                        post_details = indodax_executor.get_balance_details(force_refresh=True)
+                        if post_details.get("ok"):
+                            bal_details = post_details
+                            balances_ok = True
+                    else:
+                        pending_sell_order_times[mem_key] = time.time()
+                        pending_sell_meta[mem_key] = {
+                            "entry_price": entry_before_reset,
+                            "strategy": strategy_before_sell,
+                            "buy_ts": buy_ts_before_reset,
+                            "sell_price": actual_exit_price,
+                            "sell_fee_pct": sell_fee_pct,
+                            "buy_fee_pct": buy_fee_pct,
+                            "amount_base": amount_to_sell,
+                            "rsi_val": rsi_val,
+                        }
+                        notifier.send_message(
+                            user_id,
+                            f"[{user_id}] 🟡 **ORDER JUAL MAKER DIPASANG!**\nTarget: {symbol_indodax}\nHarga Limit: Rp {actual_exit_price:,.0f}\nAuto-fallback Taker jika belum terisi dalam 5 menit.",
+                        )
             else:
                 last_signals[mem_key] = "SELL" # Bungkam spam
 

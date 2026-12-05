@@ -25,7 +25,12 @@ from agent_brain import (
     VALID_STRATEGIES,
 )
 from screener import fetch_trending_tickers
-from exchange_handler import IndodaxHandler, build_persisted_balances_payload, get_all_tickers_idr
+from exchange_handler import (
+    IndodaxHandler,
+    build_persisted_balances_payload,
+    get_all_tickers_idr,
+    get_btc_regime_status,
+)
 from news_scraper import NewsScraper
 from onchain_radar import (
     get_macro_onchain_snapshot,
@@ -706,7 +711,12 @@ class BacktestRequest(BaseModel):
 def run_backtest(req: BacktestRequest, user_id: str = Depends(verify_token)):
     # Logika backtest dengan estimasi biaya fee & slippage Indodax agar realistis
     try:
-        from exchange_handler import IndodaxHandler, build_persisted_balances_payload, get_all_tickers_idr
+        from exchange_handler import (
+    IndodaxHandler,
+    build_persisted_balances_payload,
+    get_all_tickers_idr,
+    get_btc_regime_status,
+)
         handler = IndodaxHandler(api_key="", secret_key="", dry_run=True)
         symbol_api = req.symbol.replace("/", "")
         
@@ -1298,6 +1308,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
 
     autonomy_cfg = load_user_autonomy_config(db, user_id)
     portfolio_ctx = build_db_learning_context(db, user_id, "PORTFOLIO")
+    btc_regime = get_btc_regime_status()
     safety = check_hard_safety_rails(
         db,
         user_id,
@@ -1305,6 +1316,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         autonomy_cfg,
         max_open_positions=max_open_coins,
         learning_ctx=portfolio_ctx,
+        btc_regime=btc_regime,
     )
     total_lessons_learned = db.query(AgentMemory).filter_by(user_id=user_id).count()
     memory_rows = (
@@ -1531,6 +1543,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         "coin_specialists": coin_specialists,
         "latest_meeting": latest_meeting,
         "onchain_macro": onchain_macro,
+        "btc_regime": btc_regime,
         "recent_memories": [
             {
                 "id": m.id,
@@ -1556,6 +1569,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
             "max_open_positions": max_open_coins,
             "total_lessons_learned": total_lessons_learned,
             "portfolio_win_rate": portfolio_ctx["portfolio_win_rate"],
+            "btc_regime": btc_regime,
         },
         "recommendations": merged_recs[:5],
         "notifications": [

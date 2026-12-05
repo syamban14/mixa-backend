@@ -343,11 +343,13 @@ def check_hard_safety_rails(
     autonomy_cfg: dict,
     max_open_positions: int = 5,
     learning_ctx: Optional[dict] = None,
+    btc_regime: Optional[dict] = None,
 ) -> dict:
     """
     Pagar pengaman keras yang TIDAK BISA dilanggar AI Fund Manager:
     1) Daily Max Loss Circuit Breaker
     2) Batas Maksimal Posisi Terbuka Bersamaan
+    3) BTC Regime Filter (tahan entry altcoin baru saat BTC/IDR dump tajam)
     """
     ctx = learning_ctx or build_db_learning_context(db_session, user_id, symbol)
     daily_pnl = float(ctx["daily_realized_pnl_pct"])
@@ -356,20 +358,31 @@ def check_hard_safety_rails(
 
     circuit_breaker_triggered = daily_pnl <= -daily_limit
     exposure_cap_hit = open_cnt >= max(1, int(max_open_positions or 5))
+    btc_regime_blocked = bool(
+        isinstance(btc_regime, dict)
+        and btc_regime.get("block_altcoin_buy")
+        and (symbol or "").upper() not in ("BTC/IDR", "PORTFOLIO")
+    )
 
     reasons = []
     if circuit_breaker_triggered:
         reasons.append(f"Circuit Breaker Aktif: Rugi harian ({daily_pnl:+.2f}%) melewati batas -{daily_limit:.2f}%.")
     if exposure_cap_hit:
         reasons.append(f"Batas Eksposur Aktif: Sudah ada {open_cnt}/{max_open_positions} posisi terbuka.")
+    if btc_regime_blocked:
+        reasons.append(
+            f"BTC Regime Filter: {btc_regime.get('summary') or 'BTC sedang dump tajam, entry altcoin ditahan.'}"
+        )
 
     return {
-        "allow_buy": not (circuit_breaker_triggered or exposure_cap_hit),
+        "allow_buy": not (circuit_breaker_triggered or exposure_cap_hit or btc_regime_blocked),
         "reason": " ".join(reasons) if reasons else "Pagar pengaman aman.",
         "daily_realized_pnl_pct": daily_pnl,
         "open_positions_count": open_cnt,
         "circuit_breaker_triggered": circuit_breaker_triggered,
         "exposure_cap_hit": exposure_cap_hit,
+        "btc_regime_blocked": btc_regime_blocked,
+        "btc_regime": btc_regime,
     }
 
 
@@ -506,6 +519,7 @@ def evaluate_coin_committee_ai(
     news_digest: Optional[dict],
     ai_config: dict,
     autonomy_cfg: dict,
+    btc_regime: Optional[dict] = None,
 ) -> dict:
     """
     Komite Multi-Agent Per-Koin (Coin Specialist + MIXA Strategist + Risk Officer -> AI Fund Manager).
@@ -545,6 +559,11 @@ def evaluate_coin_committee_ai(
     macro_onchain = (news_info.get("macro_onchain") if isinstance(news_info, dict) else None) or get_macro_onchain_snapshot()
     coin_onchain = get_coin_onchain_signal(symbol)
     onchain_block = format_onchain_for_prompt(symbol, macro_onchain, coin_onchain)
+    btc_regime_line = (
+        f"\n- BTC Regime Filter: {btc_regime.get('summary')}"
+        if isinstance(btc_regime, dict) and btc_regime.get("summary")
+        else ""
+    )
 
     prompt = f"""
 Anda adalah Komite Investasi AI Otonom MIXA yang mengelola koin {symbol}.
@@ -558,7 +577,7 @@ KONDISI PASAR {symbol}:
 - Sinyal Kandidat Teknikal: {candidate_signal}
 - Status Posisi: {"MEMEGANG ASET (Entry Rp " + f"{entry_price:,.0f}" + f", PnL {unrealized_pnl:+.2f}%)" if has_pos else "TIDAK MEMEGANG ASET (Siap Entry jika aman)"}
 - Rasio Orderbook Jual/Beli (Whale Radar): {whale_ratio:.2f}x (>=3.0 berarti tembok jual berat)
-- Sentimen News Scout AI: {news_info.get('sentiment')} (skor {news_info.get('score')}) - {news_info.get('headline')}
+- Sentimen News Scout AI: {news_info.get('sentiment')} (skor {news_info.get('score')}) - {news_info.get('headline')}{btc_regime_line}
 
 {onchain_block}
 
@@ -1000,6 +1019,7 @@ def evaluate_dca_gatekeeper_ai(
     dca_amount: float,
     news_digest: Optional[dict],
     ai_config: dict,
+    btc_regime: Optional[dict] = None,
 ) -> dict:
     """Risk Officer AI & AI Fund Manager menilai apakah DCA aman atau menangkap pisau jatuh."""
     default_limit = _clamp_target_buy_price(current_price * 0.998, current_price)
@@ -1018,6 +1038,11 @@ def evaluate_dca_gatekeeper_ai(
     macro_onchain = (news_info.get("macro_onchain") if isinstance(news_info, dict) else None) or get_macro_onchain_snapshot()
     coin_onchain = get_coin_onchain_signal(symbol)
     onchain_block = format_onchain_for_prompt(symbol, macro_onchain, coin_onchain)
+    btc_regime_line = (
+        f"\n- BTC Regime Filter: {btc_regime.get('summary')}"
+        if isinstance(btc_regime, dict) and btc_regime.get("summary")
+        else ""
+    )
 
     prompt = f"""
 Anda adalah Risk Officer AI & AI Fund Manager di MIXA Trading Desk.
@@ -1027,7 +1052,7 @@ Evaluasi apakah DCA ini layak dieksekusi (harga menunjukkan tanda support/stabil
 DATA KONDISI {symbol}:
 - Harga Saat Ini: Rp {current_price:,.0f}
 - RSI-14 (Candle Close): {rsi_val:.2f}
-- Sentimen Berita: {news_info.get('sentiment')} ({news_info.get('score')}) - {news_info.get('headline')}
+- Sentimen Berita: {news_info.get('sentiment')} ({news_info.get('score')}) - {news_info.get('headline')}{btc_regime_line}
 
 {onchain_block}
 
