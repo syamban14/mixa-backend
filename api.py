@@ -645,38 +645,236 @@ def test_ai_connection(data: AITestRequest, user_id: str = Depends(verify_token)
         raise HTTPException(status_code=400, detail=res["error"])
     return res
 
+def _build_performance_analytics(db, user_id: str) -> dict:
+    """Menyusun analitik performa Net-of-Fee PnL per koin/strategi, audit Veto AI, dan memori pembelajaran."""
+    trades = (
+        db.query(TradeHistory)
+        .filter(
+            TradeHistory.user_id == user_id,
+            TradeHistory.action == "SELL",
+            TradeHistory.pnl_pct.isnot(None),
+        )
+        .order_by(TradeHistory.timestamp.asc())
+        .all()
+    )
+    states = db.query(BotState).filter_by(user_id=user_id).all()
+    state_map = {s.symbol: s for s in states}
+    memories = (
+        db.query(AgentMemory)
+        .filter_by(user_id=user_id)
+        .order_by(AgentMemory.timestamp.desc())
+        .all()
+    )
+    decisions = (
+        db.query(OfficeDecisionLog)
+        .filter_by(user_id=user_id)
+        .order_by(OfficeDecisionLog.timestamp.desc())
+        .all()
+    )
+
+    refl_queue = {}
+    for m in reversed(memories):
+        if m.memory_type == "trade_reflection" and m.strategy:
+            key = (m.symbol, round(float(m.pnl_pct or 0.0), 2))
+            refl_queue.setdefault(key, []).append(str(m.strategy))
+
+    daily_pnl = {}
+    coin_agg = {}
+    strat_agg = {}
+    pnls = []
+
+    for t in trades:
+        pnl = float(t.pnl_pct or 0.0)
+        pnls.append(pnl)
+        date_str = t.timestamp.strftime("%Y-%m-%d") if t.timestamp else "Unknown"
+        if date_str not in daily_pnl:
+            daily_pnl[date_str] = {"date": date_str, "total_pnl_pct": 0.0, "trade_count": 0, "win_count": 0}
+        daily_pnl[date_str]["total_pnl_pct"] += pnl
+        daily_pnl[date_str]["trade_count"] += 1
+        if pnl > 0:
+            daily_pnl[date_str]["win_count"] += 1
+
+        sym = t.symbol or "UNKNOWN"
+        if sym not in coin_agg:
+            st = state_map.get(sym)
+            coin_agg[sym] = {
+                "symbol": sym,
+                "trade_count": 0,
+                "win_count": 0,
+                "loss_count": 0,
+                "total_pnl_pct": 0.0,
+                "best_pnl_pct": pnl,
+                "worst_pnl_pct": pnl,
+                "current_strategy": (st.strategy if st and st.strategy else "MA Crossover"),
+                "is_active": bool(st and st.is_active == 1),
+            }
+        ca = coin_agg[sym]
+        ca["trade_count"] += 1
+        if pnl > 0:
+            ca["win_count"] += 1
+        elif pnl < 0:
+            ca["loss_count"] += 1
+        ca["total_pnl_pct"] += pnl
+        ca["best_pnl_pct"] = max(ca["best_pnl_pct"], pnl)
+        ca["worst_pnl_pct"] = min(ca["worst_pnl_pct"], pnl)
+
+        rkey = (sym, round(pnl, 2))
+        if refl_queue.get(rkey):
+            strat_name = refl_queue[rkey].pop(0)
+        elif sym in state_map and state_map[sym].strategy:
+            strat_name = state_map[sym].strategy
+        else:
+            strat_name = "MA Crossover"
+
+        if strat_name not in strat_agg:
+            strat_agg[strat_name] = {
+                "strategy": strat_name,
+                "trade_count": 0,
+                "win_count": 0,
+                "total_pnl_pct": 0.0,
+            }
+        sa = strat_agg[strat_name]
+        sa["trade_count"] += 1
+        if pnl > 0:
+            sa["win_count"] += 1
+        sa["total_pnl_pct"] += pnl
+
+    daily_list = [
+        {
+            "date": d["date"],
+            "total_pnl_pct": round(d["total_pnl_pct"], 2),
+            "trade_count": d["trade_count"],
+            "win_count": d["win_count"],
+        }
+        for d in daily_pnl.values()
+    ]
+
+    coin_breakdown = []
+    for ca in coin_agg.values():
+        cnt = ca["trade_count"]
+        coin_breakdown.append({
+            "symbol": ca["symbol"],
+            "trade_count": cnt,
+            "win_count": ca["win_count"],
+            "loss_count": ca["loss_count"],
+            "win_rate": round((ca["win_count"] / cnt * 100.0) if cnt > 0 else 0.0, 1),
+            "total_pnl_pct": round(ca["total_pnl_pct"], 2),
+            "avg_pnl_pct": round((ca["total_pnl_pct"] / cnt) if cnt > 0 else 0.0, 2),
+            "best_pnl_pct": round(ca["best_pnl_pct"], 2),
+            "worst_pnl_pct": round(ca["worst_pnl_pct"], 2),
+            "current_strategy": ca["current_strategy"],
+            "is_active": ca["is_active"],
+        })
+    coin_breakdown.sort(key=lambda item: item["total_pnl_pct"], reverse=True)
+
+    strategy_breakdown = []
+    for sa in strat_agg.values():
+        cnt = sa["trade_count"]
+        strategy_breakdown.append({
+            "strategy": sa["strategy"],
+            "trade_count": cnt,
+            "win_count": sa["win_count"],
+            "win_rate": round((sa["win_count"] / cnt * 100.0) if cnt > 0 else 0.0, 1),
+            "total_pnl_pct": round(sa["total_pnl_pct"], 2),
+            "avg_pnl_pct": round((sa["total_pnl_pct"] / cnt) if cnt > 0 else 0.0, 2),
+        })
+    strategy_breakdown.sort(key=lambda item: item["total_pnl_pct"], reverse=True)
+
+    total_trades = len(pnls)
+    total_wins = sum(1 for p in pnls if p > 0)
+    overall_win_rate = (total_wins / total_trades * 100.0) if total_trades > 0 else 0.0
+    overall_pnl = sum(pnls)
+    avg_pnl = (overall_pnl / total_trades) if total_trades > 0 else 0.0
+    best_pnl = max(pnls) if pnls else 0.0
+    worst_pnl = min(pnls) if pnls else 0.0
+    gross_wins = sum(p for p in pnls if p > 0)
+    gross_losses = abs(sum(p for p in pnls if p < 0))
+    profit_factor = round(gross_wins / gross_losses, 2) if gross_losses > 0 else (99.9 if gross_wins > 0 else 0.0)
+
+    auto_approved = sum(1 for d in decisions if d.status == "auto_approved")
+    auto_vetoed = sum(1 for d in decisions if d.status == "auto_vetoed")
+    manual_approved = sum(1 for d in decisions if d.status == "approved")
+    manual_dismissed = sum(1 for d in decisions if d.status == "dismissed")
+    meetings_held = sum(1 for d in decisions if d.action_type == "ai_internal_meeting")
+    buy_vetoes = sum(1 for d in decisions if d.action_type == "ai_gatekeeper_buy" and d.status == "auto_vetoed")
+    dca_vetoes = sum(1 for d in decisions if d.action_type == "ai_dca_gatekeeper" and d.status == "auto_vetoed")
+
+    recent_vetoes = [
+        {
+            "id": d.id,
+            "symbol": d.symbol,
+            "role": d.role,
+            "action_type": d.action_type,
+            "summary": d.summary,
+            "timestamp": d.timestamp.isoformat() if d.timestamp else None,
+        }
+        for d in decisions
+        if d.status == "auto_vetoed"
+    ][:12]
+
+    ai_audit = {
+        "total_decisions": len(decisions),
+        "auto_approved": auto_approved,
+        "auto_vetoed": auto_vetoed,
+        "manual_approved": manual_approved,
+        "manual_dismissed": manual_dismissed,
+        "meetings_held": meetings_held,
+        "buy_vetoes": buy_vetoes,
+        "dca_vetoes": dca_vetoes,
+        "recent_vetoes": recent_vetoes,
+    }
+
+    outcome_counts = {"WIN": 0, "LOSS": 0, "VETO": 0, "APPROVED": 0, "NEUTRAL": 0}
+    for m in memories:
+        out = str(m.outcome or "NEUTRAL").upper()
+        if out in outcome_counts:
+            outcome_counts[out] += 1
+        else:
+            outcome_counts["NEUTRAL"] += 1
+
+    learning_memories = [
+        {
+            "id": m.id,
+            "symbol": m.symbol,
+            "agent_role": m.agent_role,
+            "memory_type": m.memory_type,
+            "outcome": str(m.outcome or "NEUTRAL").upper(),
+            "pnl_pct": m.pnl_pct,
+            "strategy": m.strategy,
+            "lesson": m.lesson,
+            "timestamp": m.timestamp.isoformat() if m.timestamp else None,
+        }
+        for m in memories[:30]
+    ]
+
+    return {
+        "daily_stats": daily_list,
+        "summary": {
+            "total_trades": total_trades,
+            "win_rate": round(overall_win_rate, 1),
+            "overall_pnl_pct": round(overall_pnl, 2),
+            "avg_pnl_pct": round(avg_pnl, 2),
+            "best_trade_pct": round(best_pnl, 2),
+            "worst_trade_pct": round(worst_pnl, 2),
+            "profit_factor": profit_factor,
+            "total_memories": len(memories),
+            "ai_auto_approved": auto_approved,
+            "ai_auto_vetoed": auto_vetoed,
+            "meetings_held": meetings_held,
+        },
+        "coin_breakdown": coin_breakdown,
+        "strategy_breakdown": strategy_breakdown,
+        "ai_audit": ai_audit,
+        "outcome_counts": outcome_counts,
+        "learning_memories": learning_memories,
+    }
+
+
 @app.get("/api/performance")
 def get_performance(user_id: str = Depends(verify_token)):
     db = Session()
     try:
-        trades = db.query(TradeHistory).filter(TradeHistory.user_id == user_id, TradeHistory.action == "SELL", TradeHistory.pnl_pct.isnot(None)).order_by(TradeHistory.timestamp.asc()).all()
-        
-        daily_pnl = {}
-        for t in trades:
-            date_str = t.timestamp.strftime("%Y-%m-%d")
-            if date_str not in daily_pnl:
-                daily_pnl[date_str] = {'date': date_str, 'total_pnl_pct': 0.0, 'trade_count': 0, 'win_count': 0}
-            
-            daily_pnl[date_str]['total_pnl_pct'] += t.pnl_pct
-            daily_pnl[date_str]['trade_count'] += 1
-            if t.pnl_pct > 0:
-                daily_pnl[date_str]['win_count'] += 1
-                
-        daily_list = list(daily_pnl.values())
-        
-        total_trades = sum(d['trade_count'] for d in daily_list)
-        total_wins = sum(d['win_count'] for d in daily_list)
-        overall_win_rate = (total_wins / total_trades * 100) if total_trades > 0 else 0
-        overall_pnl = sum(d['total_pnl_pct'] for d in daily_list)
-        
-        return {
-            "daily_stats": daily_list,
-            "summary": {
-                "total_trades": total_trades,
-                "win_rate": overall_win_rate,
-                "overall_pnl_pct": overall_pnl
-            }
-        }
+        return _build_performance_analytics(db, user_id)
     finally:
         db.close()
 
