@@ -631,9 +631,12 @@ KONDISI PASAR {symbol}:
 ATURAN KETAT & PROAKTIF:
 1. Jika TIDAK MEMEGANG ASET, DILARANG menghasilkan final_signal "SELL".
 2. Jika SUDAH MEMEGANG ASET, DILARANG menghasilkan final_signal "BUY".
-3. PROAKTIF AI-INITIATED BUY: Meskipun Sinyal Kandidat Teknikal masih "HOLD", jika TIDAK MEMEGANG ASET dan seluruh faktor selaras kuat (tren bullish atau pantulan support + volume sehat/on-chain bagus + ruang profit menuju resistance > 1.5% melampaui fee Maker ~0.44% PP + BTC tidak dump), tim BOLEH berinisiatif menyetujui `"fund_manager_decision": "APPROVE"`, `"final_signal": "BUY"`, `confidence >= {min_conf}`, beserta `"target_buy_price"` optimal. Jangan memaksa BUY jika pasar jatuh bebas atau risk/reward buruk!
+3. PROAKTIF AI-INITIATED BUY (KALIBRASI PRO BALANCED): Meskipun Sinyal Kandidat Teknikal masih "HOLD", jika TIDAK MEMEGANG ASET dan BTC tidak sedang DUMP, tim BOLEH berinisiatif menyetujui `"fund_manager_decision": "APPROVE"`, `"final_signal": "BUY"`, `confidence >= {min_conf}`, beserta `"target_buy_price"` optimal untuk salah satu setup berprobabilitas positif berikut:
+   (a) Momentum Breakout: `EMA9 > EMA21`, volume/momentum sehat atau `BTC PUMP/NORMAL` — jarak tipis ke High 20-candle (`dist_high20_pct` kecil) adalah konfirmasi breakout valid, BUKAN alasan menolak BUY!
+   (b) Trend Pullback / Support Rebound: pantulan dekat support 20-candle atau RSI `32-58` saat tekanan jual mereda.
+   (c) Contrarian Extreme Fear Bounce: jika Fear & Greed `<= 20` (`CONTRARIAN_OPPORTUNITY`) tetapi harga koin/BTC memantul atau menguat, JANGAN mem-VETO otomatis — setujui `BUY` dengan `position_size_mult` terukur (`0.65-0.85`).
 4. PROAKTIF PROFIT-LOCK SELL: Jika SUDAH MEMEGANG ASET dan momentum berbalik melemah / tembok jual tebal / berita FUD berat sebelum SL tersentuh, tim BOLEH menyetujui `"final_signal": "SELL"` dengan `confidence >= {min_conf}`.
-5. Jika sinyal kandidat adalah "BUY" tetapi histori DB menunjukkan loss beruntun / win rate buruk / tembok jual tinggi / berita bearish berat, AI Fund Manager wajib mem-VETO ("fund_manager_decision": "VETO", "final_signal": "HOLD").
+5. DISIPLIN VETO BEROBJEK JELAS: Hanya lakukan VETO (`"fund_manager_decision": "VETO"`, `"final_signal": "HOLD"`) jika terdapat bahaya nyata spesifik — mis. `BTC DUMP`, tembok jual `whale_ratio >= 3.0x`, berita hack/FUD spesifik koin, candle merah jatuh bebas tanpa pantulan, atau loss beruntun kronis pada koin ini di histori DB. Jangan me-VETO semata-mata karena indeks sentimen umum `Extreme Fear` saat harga sedang reli!
 6. Atur "position_size_mult" antara 0.5 (ketat/berisiko) hingga 1.25 (sangat yakin & histori kuat).
 7. Tentukan "target_buy_price" (harga limit order BUY optimal dalam Rupiah, rentang aman -3% s/d +0.3% dari harga saat ini) beserta "target_buy_reason".
 

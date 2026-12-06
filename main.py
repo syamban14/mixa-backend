@@ -17,7 +17,7 @@ from exchange_handler import (
     get_btc_regime_status,
 )
 from strategy import MovingAverageStrategy, RSIBreakoutStrategy, BollingerBandsStrategy, GridTradingStrategy, compute_rsi
-from database import init_db, BotState, TradeHistory, AppConfig, Notification, AgentCycleState, get_wib_time
+from database import init_db, BotState, TradeHistory, AppConfig, Notification, AgentCycleState, OfficeDecisionLog, get_wib_time
 from news_scraper import NewsScraper
 from screener import fetch_trending_tickers, run_auto_screener_for_user
 from notifier import TelegramNotifier
@@ -68,8 +68,35 @@ pending_sell_meta = {}
 coin_entry_fee_pct = {}
 last_buy_skip_log_times = {}
 last_user_zero_coin_curate = {}
+last_order_err_notif_times = {}
 news_ai_lock = threading.Lock()
 latest_news = []
+
+
+def _record_order_failure_alert(db_session, user_id: str, symbol_indodax: str, mem_key: str, side: str, indodax_executor):
+    """Catat kegagalan order Indodax ke Notification & OfficeDecisionLog agar terlihat di UI."""
+    err_msg = getattr(indodax_executor, "last_order_error", "") or f"Order {side.upper()} ditolak oleh Indodax"
+    key = f"{mem_key}_{side.lower()}"
+    if time.time() - last_order_err_notif_times.get(key, 0.0) >= 900:
+        db_session.add(
+            Notification(
+                user_id=user_id,
+                message=f"[{symbol_indodax}] Order {side.upper()} Indodax gagal: {err_msg[:200]}",
+                type="error",
+            )
+        )
+        db_session.add(
+            OfficeDecisionLog(
+                user_id=user_id,
+                symbol=symbol_indodax,
+                role="Execution Trader",
+                action_type=f"order_{side.lower()}_failed",
+                summary=err_msg[:260],
+                status="failed",
+            )
+        )
+        last_order_err_notif_times[key] = time.time()
+        db_session.commit()
 
 
 def _is_coin_in_cooldown(db_session, user_id: str, symbol_indodax: str, mem_key: str) -> bool:
@@ -764,6 +791,8 @@ def process_coin_for_user(user_id, symbol_indodax):
                     if post_details.get("ok"):
                         bal_details = post_details
                         balances_ok = True
+                elif not DRY_RUN:
+                    _record_order_failure_alert(db_session, user_id, symbol_indodax, mem_key, "BUY", indodax_executor)
             else:
                 if time.time() - last_buy_skip_log_times.get(mem_key, 0.0) >= 900:
                     logging.info(
@@ -843,6 +872,8 @@ def process_coin_for_user(user_id, symbol_indodax):
                             user_id,
                             f"[{user_id}] 🟡 **ORDER JUAL MAKER DIPASANG!**\nTarget: {symbol_indodax}\nHarga Limit: Rp {actual_exit_price:,.0f}\nAuto-fallback Taker jika belum terisi dalam 5 menit.",
                         )
+                elif not DRY_RUN:
+                    _record_order_failure_alert(db_session, user_id, symbol_indodax, mem_key, "SELL", indodax_executor)
             else:
                 last_signals[mem_key] = "SELL" # Bungkam spam
 

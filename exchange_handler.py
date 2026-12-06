@@ -5,6 +5,7 @@ import requests
 import time
 import threading
 import hashlib
+import math
 import os
 from contextlib import contextmanager
 
@@ -25,6 +26,97 @@ INDODAX_MAKER_FEE_PCT = 0.22
 INDODAX_TAKER_FEE_PCT = 0.35
 _BTC_REGIME_CACHE = {"ts": 0.0, "data": None}
 _BTC_REGIME_LOCK = threading.Lock()
+_PAIRS_META_CACHE = {"ts": 0.0, "meta": {}}
+_PAIRS_META_LOCK = threading.Lock()
+
+
+def get_indodax_pair_meta(symbol: str, cache_ttl_sec: float = 3600.0) -> dict:
+    """Mengambil metadata tick size (price_precision) resmi Indodax dari /api/pairs (cache 1 jam)."""
+    sym_key = (symbol or "").strip().upper()
+    now = time.time()
+    with _PAIRS_META_LOCK:
+        cached = _PAIRS_META_CACHE.get("meta") or {}
+        if cached and (now - float(_PAIRS_META_CACHE.get("ts") or 0.0) < cache_ttl_sec):
+            return dict(cached.get(sym_key) or {})
+
+    try:
+        resp = requests.get("https://indodax.com/api/pairs", timeout=8)
+        resp.raise_for_status()
+        pairs = resp.json() or []
+        meta_map = {}
+        for row in pairs:
+            if not isinstance(row, dict):
+                continue
+            ticker_id = str(row.get("ticker_id") or "").lower()
+            raw_sym = str(row.get("symbol") or "").upper()
+            if ticker_id.endswith("_idr"):
+                norm_sym = f"{ticker_id[:-4].upper()}/IDR"
+            elif raw_sym.endswith("IDR") and len(raw_sym) > 3:
+                norm_sym = f"{raw_sym[:-3]}/IDR"
+            else:
+                continue
+            try:
+                p_prec = float(row.get("price_precision") or 0.0)
+            except (TypeError, ValueError):
+                p_prec = 0.0
+            try:
+                p_round = int(row.get("price_round") or 0)
+            except (TypeError, ValueError):
+                p_round = 0
+            try:
+                min_base = float(row.get("trade_min_base_currency") or 0.0)
+            except (TypeError, ValueError):
+                min_base = 0.0
+            meta_map[norm_sym] = {
+                "id": str(row.get("id") or ticker_id.replace("_", "")),
+                "ticker_id": ticker_id,
+                "price_precision": p_prec,
+                "price_round": p_round,
+                "trade_min_base_currency": min_base,
+            }
+        if meta_map:
+            with _PAIRS_META_LOCK:
+                _PAIRS_META_CACHE["ts"] = time.time()
+                _PAIRS_META_CACHE["meta"] = meta_map
+            return dict(meta_map.get(sym_key) or {})
+    except Exception as e:
+        logging.debug(f"Skip /api/pairs Indodax: {e}")
+
+    with _PAIRS_META_LOCK:
+        return dict((_PAIRS_META_CACHE.get("meta") or {}).get(sym_key) or {})
+
+
+def format_indodax_price(symbol: str, price: float, side: str = "buy", urgent: bool = False) -> tuple:
+    """Membulatkan & memformat harga sesuai kelipatan price_precision resmi Indodax per pair."""
+    raw_p = float(price or 0.0)
+    if raw_p <= 0.0:
+        return (0.0, "0")
+
+    meta = get_indodax_pair_meta(symbol)
+    tick = float(meta.get("price_precision") or 0.0)
+    if tick <= 0.0:
+        if raw_p >= 10_000_000.0:
+            tick = 1000.0
+        elif raw_p >= 100.0:
+            tick = 1.0
+        else:
+            tick = 1e-6
+
+    use_floor = (str(side).lower() == "buy") or bool(urgent)
+    if tick >= 1.0:
+        ratio = raw_p / tick
+        steps = math.floor(ratio + 1e-9) if use_floor else math.ceil(ratio - 1e-9)
+        aligned = max(tick, steps * tick)
+        aligned_int = int(round(aligned))
+        return (float(aligned_int), str(aligned_int))
+
+    ratio = raw_p / tick
+    steps = math.floor(ratio + 1e-9) if use_floor else math.ceil(ratio - 1e-9)
+    aligned = max(tick, steps * tick)
+    decimals = min(8, max(0, int(meta.get("price_round") or round(-math.log10(tick)))))
+    aligned_rounded = round(aligned, decimals)
+    price_str = f"{aligned_rounded:.{decimals}f}".rstrip("0").rstrip(".") or "0"
+    return (aligned_rounded, price_str)
 
 
 def compute_net_realized_pnl_pct(
@@ -377,6 +469,7 @@ class IndodaxHandler:
         })
         self.exchange.nonce = lambda: _next_monotonic_nonce(self.api_key)
         self.dry_run = dry_run
+        self.last_order_error = ""
         logging.info(f"IndodaxHandler initialized (Fungsi: Tangan Eksekutor - Dry Run: {dry_run})")
 
     def fetch_hidden_ohlcv(self, symbol: str = "BTCIDR", tf: str = "15", limit: int = 50) -> pd.DataFrame:
@@ -611,6 +704,11 @@ class IndodaxHandler:
             buy_price = (best_ask * 1.001) if best_ask > 0 else (current_price * 1.003 if current_price > 0 else 0.0)
             order_mode = "taker"
 
+        self.last_order_error = ""
+        aligned_buy, price_str = format_indodax_price(
+            symbol, buy_price, side="buy", urgent=(order_mode != "maker")
+        )
+        buy_price = aligned_buy
         est_fee_pct = INDODAX_MAKER_FEE_PCT if order_mode == "maker" else INDODAX_TAKER_FEE_PCT
         if self.dry_run:
             logging.info(
@@ -629,30 +727,33 @@ class IndodaxHandler:
 
         try:
             if buy_price <= 0:
+                self.last_order_error = "Harga limit BUY tidak valid (<= 0)."
                 return {}
 
-            # Gunakan Raw POST Trade untuk menghindari bug intercept parameter CCXT
+            if not getattr(self.exchange, "markets", None):
+                self.exchange.load_markets()
             market = self.exchange.market(symbol)
             market_id = market['id']
             base_coin = market.get('base') or symbol.split('/')[0]
-            price_str = self.exchange.price_to_precision(symbol, buy_price)
+            idr_int_str = str(int(round(float(amount_idr))))
 
             params = {
                 "pair": market_id,
                 "type": "buy",
                 "price": price_str,
-                "idr": str(amount_idr), # V1 format
-                "quote_quantity": str(amount_idr) # V2 format fallback
+                "idr": idr_int_str,
             }
 
             logging.info(f"Mengirim Raw POST Trade BUY ({order_mode}) ke Indodax: {params}")
 
             with _indodax_private_lock(self.api_key):
-                # Call ccxt implicit private endpoint
                 if hasattr(self.exchange, 'private_post_trade'):
                     order = self.exchange.private_post_trade(params)
                 else:
                     order = self.exchange.privatePostTrade(params)
+
+            if isinstance(order, dict) and str(order.get("success", "1")) == "0":
+                raise RuntimeError(str(order.get("error") or order))
 
             invalidate_balance_cache(self.api_key)
             if isinstance(order, dict):
@@ -673,6 +774,7 @@ class IndodaxHandler:
             logging.info(f"BUY Order Indodax BERHASIL ({order_mode}): {order}")
             return order
         except Exception as e:
+            self.last_order_error = str(e)
             logging.error(f"Order Beli Indodax GAGAL: {e}")
             return {}
 
@@ -694,6 +796,11 @@ class IndodaxHandler:
             sell_price = best_ask if best_ask > 0 else (current_price * 1.0005 if current_price > 0 else 0.0)
             order_mode = "maker"
 
+        self.last_order_error = ""
+        aligned_sell, price_str = format_indodax_price(
+            symbol, sell_price, side="sell", urgent=urgent
+        )
+        sell_price = aligned_sell
         est_fee_pct = INDODAX_MAKER_FEE_PCT if order_mode == "maker" else INDODAX_TAKER_FEE_PCT
         if self.dry_run:
             logging.info(
@@ -712,23 +819,22 @@ class IndodaxHandler:
 
         try:
             if sell_price <= 0:
+                self.last_order_error = "Harga limit SELL tidak valid (<= 0)."
                 return {}
 
-            # Gunakan Raw POST Trade untuk menghindari bug CCXT
+            if not getattr(self.exchange, "markets", None):
+                self.exchange.load_markets()
             market = self.exchange.market(symbol)
             market_id = market['id']
             base_coin = market.get('base') or symbol.split('/')[0]
             base = base_coin.lower() # e.g., 'btc'
-            
-            price_str = self.exchange.price_to_precision(symbol, sell_price)
             amount_str = self.exchange.amount_to_precision(symbol, amount_base)
             
             params = {
                 "pair": market_id,
                 "type": "sell",
                 "price": price_str,
-                base: amount_str, # V1 format (e.g. btc: "0.001")
-                "quote_quantity": str(amount_base * sell_price) # V2 fallback
+                base: amount_str,
             }
             
             logging.info(f"Mengirim Raw POST Trade SELL ({order_mode}) ke Indodax: {params}")
@@ -738,6 +844,9 @@ class IndodaxHandler:
                     order = self.exchange.private_post_trade(params)
                 else:
                     order = self.exchange.privatePostTrade(params)
+
+            if isinstance(order, dict) and str(order.get("success", "1")) == "0":
+                raise RuntimeError(str(order.get("error") or order))
 
             invalidate_balance_cache(self.api_key)
             if isinstance(order, dict):
@@ -758,6 +867,7 @@ class IndodaxHandler:
             logging.info(f"SELL Order Indodax BERHASIL ({order_mode}): {order}")
             return order
         except Exception as e:
+            self.last_order_error = str(e)
             logging.error(f"Order Jual Indodax GAGAL: {e}")
             return {}
 

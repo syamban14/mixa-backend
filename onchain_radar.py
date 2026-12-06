@@ -118,15 +118,21 @@ def get_macro_onchain_snapshot(
 
     if fg_val >= 55:
         macro_bias = "BULLISH"
+        bias_note = macro_bias
+    elif fg_val <= 20:
+        macro_bias = "CONTRARIAN_OPPORTUNITY"
+        bias_note = "CONTRARIAN_OPPORTUNITY (zona akumulasi contrarian bila harga/BTC memantul; gunakan size 0.65x-0.85x, jangan veto buta)"
     elif fg_val <= 35:
-        macro_bias = "BEARISH"
+        macro_bias = "CAUTIOUS"
+        bias_note = macro_bias
     else:
         macro_bias = "NEUTRAL"
+        bias_note = macro_bias
 
     summary = (
         f"Fear&Greed: {fg_val} ({fg_label}) | "
         f"Mempool BTC: {btc_fee} sat/vB ({btc_mempool_tx:,} tx) | "
-        f"Bias Makro: {macro_bias}"
+        f"Bias Makro: {bias_note}"
     )
 
     result = {
