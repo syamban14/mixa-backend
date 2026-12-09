@@ -609,14 +609,17 @@ def update_config(data: ConfigUpdate, user_id: str = Depends(verify_token)):
     finally:
         db.close()
 
-class AITestRequest(BaseModel):
+class AIModelsRequest(BaseModel):
     ai_provider: str = "google"
     ai_base_url: Optional[str] = ""
     ai_api_key: Optional[str] = ""
+
+
+class AITestRequest(AIModelsRequest):
     gemini_model: str = "gemini-2.5-flash"
 
-@app.post("/api/config/ai_test")
-def test_ai_connection(data: AITestRequest, user_id: str = Depends(verify_token)):
+
+def _resolve_ai_request_inputs(data: AIModelsRequest, user_id: str) -> tuple[str, str, str]:
     norm_provider = (data.ai_provider or "google").strip().lower()
     if norm_provider not in ("google", "openai_compatible"):
         raise HTTPException(status_code=400, detail="ai_provider harus 'google' atau 'openai_compatible'")
@@ -626,17 +629,36 @@ def test_ai_connection(data: AITestRequest, user_id: str = Depends(verify_token)
         raise HTTPException(status_code=400, detail="Custom Endpoint URL harus diawali http:// atau https://")
 
     effective_key = (data.ai_api_key or "").strip()
-    db = Session()
-    try:
-        if not effective_key:
+    if not effective_key:
+        db = Session()
+        try:
             saved_cfg = load_user_ai_config(db, user_id)
             if saved_cfg["provider"] == norm_provider and saved_cfg["api_key"]:
                 effective_key = saved_cfg["api_key"]
-    finally:
-        db.close()
+        finally:
+            db.close()
+    return norm_provider, norm_base_url, effective_key
+
+
+@app.post("/api/config/ai_test")
+def test_ai_connection(data: AITestRequest, user_id: str = Depends(verify_token)):
+    norm_provider, norm_base_url, effective_key = _resolve_ai_request_inputs(data, user_id)
 
     res = MixaAI().test_connection(
         model_name=(data.gemini_model or "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        provider=norm_provider,
+        base_url=norm_base_url,
+        api_key=effective_key,
+    )
+    if not res["ok"]:
+        raise HTTPException(status_code=400, detail=res["error"])
+    return res
+
+
+@app.post("/api/config/ai_models")
+def list_ai_endpoint_models(data: AIModelsRequest, user_id: str = Depends(verify_token)):
+    norm_provider, norm_base_url, effective_key = _resolve_ai_request_inputs(data, user_id)
+    res = MixaAI().fetch_models(
         provider=norm_provider,
         base_url=norm_base_url,
         api_key=effective_key,

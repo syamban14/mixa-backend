@@ -33,12 +33,40 @@ def load_user_ai_config(db_session, user_id: str) -> dict:
 
 
 def _strip_json_wrappers(raw: str) -> str:
-    """Membersihkan blok <think> dan markdown code fence sebelum parsing JSON."""
+    """Membersihkan blok <think>, markdown fence, dan teks pengantar sebelum parsing JSON."""
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw or "", flags=re.IGNORECASE).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
-    return cleaned.strip()
+        cleaned = cleaned.strip()
+
+    try:
+        json.loads(cleaned)
+        return cleaned
+    except Exception:
+        pass
+
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE)
+    if fence_match:
+        candidate = fence_match.group(1).strip()
+        try:
+            json.loads(candidate)
+            return candidate
+        except Exception:
+            cleaned = candidate
+
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        start = cleaned.find(open_ch)
+        end = cleaned.rfind(close_ch)
+        if start != -1 and end > start:
+            candidate = cleaned[start : end + 1].strip()
+            try:
+                json.loads(candidate)
+                return candidate
+            except Exception:
+                continue
+
+    return cleaned
 
 
 class MixaAI:
@@ -69,22 +97,41 @@ class MixaAI:
         return provider, base_url, api_key, model
 
     @staticmethod
-    def _build_openai_url(base_url: str) -> str:
+    def _validate_http_url(base_url: str, required_msg: str = "") -> str:
         url = (base_url or "").strip().rstrip("/")
         if not url:
-            raise ValueError("Custom Endpoint URL wajib diisi untuk provider OpenAI-Compatible.")
+            if required_msg:
+                raise ValueError(required_msg)
+            return ""
         if not (url.startswith("http://") or url.startswith("https://")):
             raise ValueError("Custom Endpoint URL harus diawali http:// atau https://.")
-        if not url.endswith("/chat/completions"):
-            url = f"{url}/chat/completions"
         return url
 
+    @staticmethod
+    def _build_openai_url(base_url: str) -> str:
+        url = MixaAI._validate_http_url(
+            base_url, "Custom Endpoint URL wajib diisi untuk provider OpenAI-Compatible."
+        )
+        if url.endswith("/chat/completions") or url.endswith("/responses"):
+            return url
+        return f"{url}/chat/completions"
+
+    @staticmethod
+    def _build_openai_models_url(base_url: str) -> str:
+        url = MixaAI._validate_http_url(
+            base_url, "Custom Endpoint URL wajib diisi untuk provider OpenAI-Compatible."
+        )
+        for suffix in ("/chat/completions", "/responses"):
+            if url.endswith(suffix):
+                return f"{url[:-len(suffix)]}/models"
+        if url.endswith("/models"):
+            return url
+        return f"{url}/models"
+
     def _build_google_url(self, base_url: str, model_name: str) -> str:
-        url = (base_url or "").strip().rstrip("/")
+        url = self._validate_http_url(base_url)
         if not url:
             return self.default_google_base_url.format(model_name)
-        if not (url.startswith("http://") or url.startswith("https://")):
-            raise ValueError("Custom Endpoint URL harus diawali http:// atau https://.")
         if "{model}" in url:
             return url.replace("{model}", model_name)
         if "{}" in url:
@@ -96,33 +143,289 @@ class MixaAI:
         return f"{url}/v1beta/models/{model_name}:generateContent"
 
     @staticmethod
-    def _extract_openai_text(data: dict) -> str:
-        choices = data.get("choices") or []
-        if not choices:
+    def _build_google_models_url(base_url: str) -> str:
+        url = MixaAI._validate_http_url(base_url)
+        if not url:
+            return "https://generativelanguage.googleapis.com/v1beta/models"
+        if "/models/" in url:
+            prefix = url.split("/models/", 1)[0].rstrip("/")
+            return f"{prefix}/models"
+        if url.endswith("/models"):
+            return url
+        if url.endswith("/v1beta") or url.endswith("/v1"):
+            return f"{url}/models"
+        return f"{url}/v1beta/models"
+
+    @staticmethod
+    def _read_response_text(response) -> str:
+        """Membaca body respons sebagai UTF-8 bila server tidak menyertakan charset eksplisit."""
+        raw_bytes = getattr(response, "content", None)
+        encoding = getattr(response, "encoding", None)
+        if isinstance(raw_bytes, (bytes, bytearray)):
+            if not raw_bytes:
+                return ""
+            if not encoding or str(encoding).upper() in ("ISO-8859-1", "LATIN-1", "LATIN1"):
+                return bytes(raw_bytes).decode("utf-8", errors="replace")
+            try:
+                return bytes(raw_bytes).decode(encoding, errors="replace")
+            except LookupError:
+                return bytes(raw_bytes).decode("utf-8", errors="replace")
+        raw_text = getattr(response, "text", "")
+        return raw_text if isinstance(raw_text, str) else ""
+
+    @staticmethod
+    def _extract_error_message(data) -> str:
+        """Mengekstrak pesan error in-band dari payload JSON proxy AI."""
+        if not isinstance(data, dict):
             return ""
-        message = choices[0].get("message") or {}
-        content = message.get("content", "")
+        err = data.get("error")
+        if err:
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("detail") or err.get("code") or json.dumps(err, ensure_ascii=False)
+            else:
+                msg = str(err)
+            return re.sub(r"\s+", " ", str(msg)).strip()[:220]
+        if data.get("detail") and not any(
+            k in data for k in ("choices", "candidates", "output", "output_text", "content", "message", "response")
+        ):
+            return re.sub(r"\s+", " ", str(data["detail"])).strip()[:220]
+        return ""
+
+    @staticmethod
+    def _extract_response_error_snippet(response) -> str:
+        raw_body = MixaAI._read_response_text(response).strip()
+        if not raw_body:
+            return ""
+        try:
+            err_msg = MixaAI._extract_error_message(json.loads(raw_body))
+            if err_msg:
+                return err_msg
+        except Exception:
+            pass
+        return re.sub(r"\s+", " ", raw_body)[:220]
+
+    @staticmethod
+    def _extract_text_from_content(content) -> str:
+        """Mengekstrak teks dari field content bertipe string atau list of blocks."""
         if isinstance(content, str):
             return content.strip()
         if isinstance(content, list):
             parts = []
             for block in content:
-                if isinstance(block, dict) and block.get("text"):
-                    parts.append(str(block["text"]))
-                elif isinstance(block, str):
+                if isinstance(block, dict):
+                    val = block.get("text") or block.get("content") or ""
+                    if isinstance(val, str) and val:
+                        parts.append(val)
+                elif isinstance(block, str) and block:
                     parts.append(block)
             return "\n".join(parts).strip()
-        return str(content or "").strip()
+        return str(content or "").strip() if content is not None else ""
+
+    @staticmethod
+    def _extract_openai_text(data: dict) -> str:
+        """Mengekstrak teks output dari format OpenAI Chat Completions, Responses API, Anthropic, atau Ollama."""
+        err_msg = MixaAI._extract_error_message(data)
+        if err_msg:
+            raise RuntimeError(f"Endpoint AI mengembalikan error: {err_msg}")
+
+        choices = data.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            c0 = choices[0]
+            message = c0.get("message") if isinstance(c0.get("message"), dict) else {}
+            delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else {}
+
+            for candidate in (
+                MixaAI._extract_text_from_content(message.get("content")),
+                MixaAI._extract_text_from_content(delta.get("content")),
+                c0.get("text") if isinstance(c0.get("text"), str) else "",
+                MixaAI._extract_text_from_content(message.get("reasoning_content")),
+                MixaAI._extract_text_from_content(delta.get("reasoning_content")),
+            ):
+                if isinstance(candidate, str) and candidate.strip():
+                    return candidate.strip()
+
+        if isinstance(data.get("output_text"), str) and data["output_text"].strip():
+            return data["output_text"].strip()
+
+        output_items = data.get("output")
+        if isinstance(output_items, list):
+            out_parts = []
+            for item in output_items:
+                if isinstance(item, dict):
+                    txt = MixaAI._extract_text_from_content(item.get("content"))
+                    if not txt and isinstance(item.get("text"), str):
+                        txt = item["text"].strip()
+                    if txt:
+                        out_parts.append(txt)
+            if out_parts:
+                return "\n".join(out_parts).strip()
+
+        if isinstance(data.get("content"), list):
+            txt = MixaAI._extract_text_from_content(data["content"])
+            if txt:
+                return txt
+
+        if isinstance(data.get("message"), dict):
+            txt = MixaAI._extract_text_from_content(data["message"].get("content"))
+            if txt:
+                return txt
+
+        if isinstance(data.get("response"), str) and data["response"].strip():
+            return data["response"].strip()
+
+        return ""
 
     @staticmethod
     def _extract_google_text(data: dict) -> str:
+        """Mengekstrak teks output dari format Google Gemini generateContent."""
+        err_msg = MixaAI._extract_error_message(data)
+        if err_msg:
+            raise RuntimeError(f"Endpoint AI mengembalikan error: {err_msg}")
         candidates = data.get("candidates") or []
-        if not candidates:
+        if not candidates or not isinstance(candidates[0], dict):
             return ""
         content = candidates[0].get("content") or {}
         parts = content.get("parts") or []
         texts = [str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")]
         return "\n".join(texts).strip()
+
+    @staticmethod
+    def _extract_chunk_fragments(chunk: dict, provider: str) -> tuple[str, str]:
+        """Mengembalikan tuple (content_piece, reasoning_piece) tanpa strip untuk merangkai stream."""
+        err_msg = MixaAI._extract_error_message(chunk)
+        if err_msg:
+            raise RuntimeError(f"Endpoint AI mengembalikan error (stream): {err_msg}")
+
+        if provider == "google":
+            candidates = chunk.get("candidates") or []
+            if candidates and isinstance(candidates[0], dict):
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                return "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")), ""
+            return "", ""
+
+        chunk_type = str(chunk.get("type") or "")
+        if chunk_type == "response.output_text.delta" and isinstance(chunk.get("delta"), str):
+            return chunk["delta"], ""
+        if chunk_type == "response.completed" and isinstance(chunk.get("response"), dict):
+            return MixaAI._extract_openai_text(chunk["response"]), ""
+
+        choices = chunk.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            c0 = choices[0]
+            delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else {}
+            message = c0.get("message") if isinstance(c0.get("message"), dict) else {}
+            content_piece = delta.get("content")
+            if content_piece is None:
+                content_piece = message.get("content")
+            if content_piece is None and isinstance(c0.get("text"), str):
+                content_piece = c0.get("text")
+            reasoning_piece = delta.get("reasoning_content") or message.get("reasoning_content") or ""
+            content_str = content_piece if isinstance(content_piece, str) else ""
+            reasoning_str = reasoning_piece if isinstance(reasoning_piece, str) else ""
+            return content_str, reasoning_str
+
+        if isinstance(chunk.get("delta"), dict) and isinstance(chunk["delta"].get("text"), str):
+            return chunk["delta"]["text"], ""
+
+        if isinstance(chunk.get("message"), dict) and isinstance(chunk["message"].get("content"), str):
+            return chunk["message"]["content"], ""
+
+        if isinstance(chunk.get("response"), str):
+            return chunk["response"], ""
+
+        return "", ""
+
+    @staticmethod
+    def _parse_sse_text(raw_body: str, provider: str) -> str:
+        """Merangkai teks dari respons Server-Sent Events (text/event-stream)."""
+        content_parts = []
+        reasoning_parts = []
+        for raw_line in raw_body.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(":") or line.startswith("event:"):
+                continue
+            if not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(payload_str)
+            except ValueError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            c_piece, r_piece = MixaAI._extract_chunk_fragments(chunk, provider)
+            if c_piece:
+                content_parts.append(c_piece)
+            elif r_piece and not content_parts:
+                reasoning_parts.append(r_piece)
+
+        if content_parts:
+            return "".join(content_parts).strip()
+        return "".join(reasoning_parts).strip()
+
+    @staticmethod
+    def _parse_ndjson_text(raw_body: str, provider: str) -> str:
+        """Merangkai teks dari respons NDJSON (misal streaming Ollama tanpa prefix data:)."""
+        lines = [ln.strip() for ln in raw_body.splitlines() if ln.strip()]
+        if len(lines) < 2:
+            return ""
+        content_parts = []
+        reasoning_parts = []
+        for line in lines:
+            try:
+                chunk = json.loads(line)
+            except ValueError:
+                return ""
+            if not isinstance(chunk, dict):
+                return ""
+            c_piece, r_piece = MixaAI._extract_chunk_fragments(chunk, provider)
+            if c_piece:
+                content_parts.append(c_piece)
+            elif r_piece and not content_parts:
+                reasoning_parts.append(r_piece)
+        if content_parts:
+            return "".join(content_parts).strip()
+        return "".join(reasoning_parts).strip()
+
+    def _parse_llm_response(self, response, provider: str, model: str) -> tuple[str, bool]:
+        """Memparsing respons HTTP 2xx menjadi (teks_output, is_empty_body)."""
+        raw_body = self._read_response_text(response)
+        headers = getattr(response, "headers", None) or {}
+        content_type = str(headers.get("Content-Type") or headers.get("content-type") or "").lower()
+        status_code = getattr(response, "status_code", 200)
+
+        if not raw_body.strip():
+            return "", True
+
+        stripped_left = raw_body.lstrip()
+        if "text/event-stream" in content_type or stripped_left.startswith(("data:", "event:")):
+            text = self._parse_sse_text(raw_body, provider)
+            if not text:
+                raise RuntimeError(
+                    f"Stream SSE AI selesai tanpa teks output (HTTP {status_code}, model '{model}')."
+                )
+            return text, False
+
+        try:
+            data = json.loads(raw_body)
+        except ValueError:
+            ndjson_text = self._parse_ndjson_text(raw_body, provider)
+            if ndjson_text:
+                return ndjson_text, False
+            snippet = re.sub(r"\s+", " ", raw_body).strip()[:200]
+            raise RuntimeError(
+                f"Respons AI bukan JSON valid (HTTP {status_code}, Content-Type: {content_type or '-'}): {snippet}"
+            )
+
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Format JSON AI tidak dikenali (tipe {type(data).__name__}).")
+
+        text = self._extract_openai_text(data) if provider == "openai_compatible" else self._extract_google_text(data)
+        if not text:
+            raise RuntimeError(f"Respons JSON endpoint AI tidak berisi teks output (model '{model}').")
+        return text, False
 
     def _call_llm(
         self,
@@ -136,30 +439,64 @@ class MixaAI:
 
         if provider == "openai_compatible":
             url = self._build_openai_url(base_url)
-            headers = {"Content-Type": "application/json"}
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            payload = {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.2,
-            }
-            req_kwargs = {"headers": headers, "json": payload, "timeout": timeout}
+            if url.endswith("/responses"):
+                payload = {"model": model, "input": prompt, "stream": False}
+            else:
+                payload = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.2,
+                    "stream": False,
+                }
+            req_params = None
         else:
             if not api_key:
                 raise ValueError("API Key Google Gemini belum dikonfigurasi di Config maupun .env server.")
             url = self._build_google_url(base_url, model)
-            headers = {"Content-Type": "application/json"}
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
             payload = {"contents": [{"parts": [{"text": prompt}]}]}
-            req_kwargs = {"headers": headers, "params": {"key": api_key}, "json": payload, "timeout": timeout}
+            req_params = {"key": api_key}
+
+        def _send_once(req_headers: dict, req_payload: dict):
+            kwargs = {"headers": dict(req_headers), "json": dict(req_payload), "timeout": timeout}
+            if req_params is not None:
+                kwargs["params"] = req_params
+            return requests.post(url, **kwargs)
 
         last_err = "Tidak ada respons dari endpoint AI."
         for attempt in range(max_retries):
-            response = None
             try:
-                response = requests.post(url, **req_kwargs)
+                cur_headers = dict(headers)
+                cur_payload = dict(payload)
+                response = _send_once(cur_headers, cur_payload)
+
+                if response.status_code == 400 and provider == "openai_compatible":
+                    err_snippet = self._extract_response_error_snippet(response)
+                    err_lower = err_snippet.lower()
+                    if "temperature" in err_lower and "temperature" in cur_payload:
+                        cur_payload.pop("temperature", None)
+                        response = _send_once(cur_headers, cur_payload)
+                        if response.status_code == 400:
+                            err_snippet = self._extract_response_error_snippet(response)
+                            err_lower = err_snippet.lower()
+                    if response.status_code == 400 and "stream" in err_lower and cur_payload.get("stream") is False:
+                        cur_payload["stream"] = True
+                        cur_headers["Accept"] = "text/event-stream"
+                        response = _send_once(cur_headers, cur_payload)
+
                 if response.status_code in (429, 500, 502, 503, 504):
-                    last_err = f"Server AI sibuk (HTTP {response.status_code})."
+                    detail = self._extract_response_error_snippet(response)
+                    last_err = (
+                        f"Server AI sibuk/error (HTTP {response.status_code}): {detail}"
+                        if detail
+                        else f"Server AI sibuk (HTTP {response.status_code})."
+                    )
                     logging.warning(f"{last_err} Percobaan {attempt + 1}/{max_retries}...")
                     if attempt < max_retries - 1:
                         time.sleep(5)
@@ -167,21 +504,28 @@ class MixaAI:
                     raise RuntimeError(last_err)
 
                 if not response.ok:
-                    snippet = (response.text or "")[:220].replace("\n", " ")
+                    snippet = self._extract_response_error_snippet(response)
                     raise RuntimeError(f"Endpoint AI menolak permintaan (HTTP {response.status_code}): {snippet}")
 
-                data = response.json()
-                text = (
-                    self._extract_openai_text(data)
-                    if provider == "openai_compatible"
-                    else self._extract_google_text(data)
-                )
-                if not text:
-                    raise RuntimeError("Respons JSON endpoint AI tidak berisi teks output.")
+                text, is_empty = self._parse_llm_response(response, provider, model)
+                if is_empty and provider == "openai_compatible" and cur_payload.get("stream") is False:
+                    cur_payload["stream"] = True
+                    cur_headers["Accept"] = "text/event-stream"
+                    response = _send_once(cur_headers, cur_payload)
+                    if not response.ok:
+                        snippet = self._extract_response_error_snippet(response)
+                        raise RuntimeError(f"Endpoint AI menolak permintaan stream (HTTP {response.status_code}): {snippet}")
+                    text, is_empty = self._parse_llm_response(response, provider, model)
+
+                if is_empty:
+                    resp_headers = getattr(response, "headers", None) or {}
+                    content_type = str(resp_headers.get("Content-Type") or resp_headers.get("content-type") or "-")
+                    raise RuntimeError(
+                        f"Endpoint AI mengembalikan body kosong (HTTP {response.status_code}, Content-Type: {content_type}). "
+                        f"Cek URL, API key, dan klik 'Cek Model' untuk memastikan nama model '{model}' valid di proxy."
+                    )
                 return text
 
-            except ValueError as e:
-                raise RuntimeError(f"Respons AI bukan JSON valid: {e}")
             except requests.exceptions.RequestException as e:
                 last_err = f"Gagal menghubungi endpoint AI ({type(e).__name__})."
                 logging.error(f"Error komunikasi MIXA AI [{provider}]: {type(e).__name__}")
@@ -191,6 +535,8 @@ class MixaAI:
                 raise RuntimeError(last_err)
             except RuntimeError:
                 raise
+            except ValueError as e:
+                raise RuntimeError(f"Respons AI bukan JSON valid: {e}")
             except Exception as e:
                 last_err = f"Error komunikasi MIXA AI: {type(e).__name__}"
                 logging.error(f"{last_err}: {e}")
@@ -200,6 +546,100 @@ class MixaAI:
                 raise RuntimeError(last_err)
 
         raise RuntimeError(last_err)
+
+    def fetch_models(
+        self,
+        provider: str = "google",
+        base_url: str = "",
+        api_key: str = "",
+        timeout: int = 12,
+    ) -> dict:
+        """Mengambil daftar ID model yang tersedia dari endpoint /models provider aktif."""
+        norm_provider, norm_url, resolved_key, _ = self._resolve_config(
+            DEFAULT_MODEL,
+            {"provider": provider, "base_url": base_url, "api_key": api_key, "model": DEFAULT_MODEL},
+        )
+        try:
+            if norm_provider == "openai_compatible":
+                models_url = self._build_openai_models_url(norm_url)
+                headers = {"Accept": "application/json"}
+                if resolved_key:
+                    headers["Authorization"] = f"Bearer {resolved_key}"
+                req_kwargs = {"headers": headers, "timeout": timeout}
+            else:
+                if not resolved_key:
+                    raise ValueError("API Key Google Gemini belum dikonfigurasi di Config maupun .env server.")
+                models_url = self._build_google_models_url(norm_url)
+                req_kwargs = {"headers": {"Accept": "application/json"}, "params": {"key": resolved_key}, "timeout": timeout}
+        except Exception as e:
+            return {
+                "ok": False,
+                "provider": norm_provider,
+                "resolved_url": norm_url,
+                "models": [],
+                "error": str(e),
+            }
+
+        try:
+            response = requests.get(models_url, **req_kwargs)
+            if not response.ok:
+                snippet = self._extract_response_error_snippet(response)
+                raise RuntimeError(f"Endpoint /models menolak permintaan (HTTP {response.status_code}): {snippet}")
+
+            raw_body = self._read_response_text(response).strip()
+            if not raw_body:
+                raise RuntimeError(f"Endpoint /models mengembalikan body kosong (HTTP {response.status_code}).")
+            data = json.loads(raw_body)
+            if not isinstance(data, dict):
+                raise RuntimeError("Format JSON daftar model tidak dikenali.")
+
+            err_msg = self._extract_error_message(data)
+            if err_msg:
+                raise RuntimeError(f"Endpoint /models mengembalikan error: {err_msg}")
+
+            raw_items = data.get("data") if isinstance(data.get("data"), list) else data.get("models")
+            if not isinstance(raw_items, list):
+                raw_items = []
+
+            seen = set()
+            models = []
+            for item in raw_items:
+                mid = ""
+                if isinstance(item, dict):
+                    mid = str(item.get("id") or item.get("name") or "").strip()
+                elif isinstance(item, str):
+                    mid = item.strip()
+                if norm_provider == "google" and mid.startswith("models/"):
+                    mid = mid[len("models/"):]
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    models.append(mid)
+                    if len(models) >= 100:
+                        break
+
+            return {
+                "ok": True,
+                "provider": norm_provider,
+                "resolved_url": models_url,
+                "models": models,
+                "error": "",
+            }
+        except requests.exceptions.RequestException as e:
+            return {
+                "ok": False,
+                "provider": norm_provider,
+                "resolved_url": models_url,
+                "models": [],
+                "error": f"Gagal menghubungi endpoint /models ({type(e).__name__}).",
+            }
+        except Exception as e:
+            return {
+                "ok": False,
+                "provider": norm_provider,
+                "resolved_url": models_url,
+                "models": [],
+                "error": str(e),
+            }
 
     def test_connection(
         self,
@@ -239,7 +679,7 @@ class MixaAI:
                 "Balas hanya dengan kata: OK",
                 model_name=norm_model,
                 ai_config=cfg,
-                timeout=15,
+                timeout=25,
                 max_retries=1,
             )
             elapsed_ms = int((time.perf_counter() - started) * 1000)
