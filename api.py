@@ -1746,12 +1746,32 @@ def _build_office_snapshot(db, user_id: str) -> dict:
 
     merged_recs = []
     seen_rec_keys = set()
+    dismiss_cutoff = get_wib_time() - timedelta(hours=12)
+    recent_dismissed_rows = (
+        db.query(OfficeDecisionLog)
+        .filter(
+            OfficeDecisionLog.user_id == user_id,
+            OfficeDecisionLog.status == "dismissed",
+            OfficeDecisionLog.timestamp >= dismiss_cutoff,
+        )
+        .all()
+    )
+    dismissed_rec_keys = {
+        (_normalize_office_symbol(d.symbol), d.action_type)
+        for d in recent_dismissed_rows
+    }
+
     for rec in ai_war_recs + recommendations:
-        r_key = (rec.get("symbol"), rec.get("action_type"))
-        if r_key in seen_rec_keys:
+        if not isinstance(rec, dict):
+            continue
+        norm_rec_sym = _normalize_office_symbol(rec.get("symbol"))
+        rec_copy = dict(rec)
+        rec_copy["symbol"] = norm_rec_sym
+        r_key = (norm_rec_sym, rec_copy.get("action_type"))
+        if r_key in seen_rec_keys or r_key in dismissed_rec_keys:
             continue
         seen_rec_keys.add(r_key)
-        merged_recs.append(rec)
+        merged_recs.append(rec_copy)
 
     onchain_macro = get_macro_onchain_snapshot(cached_only=True)
     if not onchain_macro.get("fetched_at"):
@@ -1929,6 +1949,53 @@ def ask_office_agent(req: OfficeAskRequest, user_id: str = Depends(verify_token)
         db.close()
 
 
+def _normalize_office_symbol(raw: Optional[str]) -> str:
+    """Menormalisasi simbol dari War Room agar PORTFOLIO tidak berubah menjadi PORTFOLIO/IDR."""
+    val = (raw or "").strip().upper().replace("_", "/")
+    if not val or val in ("PORTFOLIO", "PORTFOLIO/IDR", "ALL", "-"):
+        return "PORTFOLIO"
+    if "/" not in val:
+        val = f"{val}/IDR"
+    return val
+
+
+def _remove_resolved_war_room_rec(
+    db,
+    user_id: str,
+    norm_symbol: str,
+    action_type: str,
+    rec_id: Optional[str] = None,
+):
+    """Menghapus usulan War Room yang sudah disetujui/diabaikan agar tidak muncul ulang."""
+    fm_cyc = db.query(AgentCycleState).filter_by(user_id=user_id, agent_id="fund_manager").first()
+    if not fm_cyc or not fm_cyc.details_json:
+        return
+    try:
+        fm_det = json.loads(fm_cyc.details_json)
+    except Exception:
+        return
+    if not isinstance(fm_det, dict) or not isinstance(fm_det.get("war_room_recommendations"), list):
+        return
+
+    filtered = []
+    changed = False
+    for item in fm_det["war_room_recommendations"]:
+        if not isinstance(item, dict):
+            continue
+        item_sym = _normalize_office_symbol(item.get("symbol"))
+        item_act = str(item.get("action_type") or "").strip()
+        same_id = bool(rec_id and item.get("id") == rec_id)
+        same_pair = item_sym == norm_symbol and item_act == action_type
+        if same_id or same_pair:
+            changed = True
+            continue
+        filtered.append(item)
+
+    if changed:
+        fm_det["war_room_recommendations"] = filtered
+        fm_cyc.details_json = json.dumps(fm_det, ensure_ascii=False)
+
+
 class OfficeDecisionRequest(BaseModel):
     symbol: str
     action_type: str
@@ -1936,6 +2003,7 @@ class OfficeDecisionRequest(BaseModel):
     summary: str = ""
     approve: bool = True
     params: Optional[dict] = None
+    rec_id: Optional[str] = None
 
 
 @app.post("/api/office/decision")
@@ -1943,14 +2011,21 @@ def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(v
     db = Session()
     try:
         params = req.params or {}
+        norm_symbol = _normalize_office_symbol(req.symbol)
         applied_message = "Usulan diabaikan oleh Fund Manager."
 
         if req.approve:
-            state = db.query(BotState).filter_by(user_id=user_id, symbol=req.symbol).first()
+            state = (
+                None
+                if norm_symbol == "PORTFOLIO"
+                else db.query(BotState).filter_by(user_id=user_id, symbol=norm_symbol).first()
+            )
 
             if req.action_type == "add_coin":
+                if norm_symbol == "PORTFOLIO":
+                    raise HTTPException(status_code=400, detail="Simbol PORTFOLIO tidak dapat ditambahkan sebagai koin trading.")
                 if not state:
-                    state = BotState(user_id=user_id, symbol=req.symbol, is_active=1, signal="HOLD", mode="AUTO")
+                    state = BotState(user_id=user_id, symbol=norm_symbol, is_active=1, signal="HOLD", mode="AUTO")
                     db.add(state)
                 else:
                     state.is_active = 1
@@ -1962,39 +2037,36 @@ def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(v
                     state.stop_loss_pct = max(2.0, min(8.0, float(params["stop_loss_pct"])))
                 if "buy_amount" in params:
                     state.buy_amount = max(10500.0, float(params["buy_amount"]))
-                applied_message = f"Koin {req.symbol} ditambahkan/diaktifkan dengan strategi {state.strategy}."
-            else:
-                if not state:
-                    raise HTTPException(status_code=404, detail=f"Koin {req.symbol} tidak ditemukan")
-
+                applied_message = f"Koin {norm_symbol} ditambahkan/diaktifkan dengan strategi {state.strategy}."
+            elif state is not None:
                 if req.action_type == "enable_trailing_stop":
                     state.use_trailing_stop = 1
                     state.trailing_stop_pct = float(params.get("trailing_stop_pct", 2.0))
-                    applied_message = f"Trailing Stop {state.trailing_stop_pct}% diaktifkan pada {req.symbol}."
+                    applied_message = f"Trailing Stop {state.trailing_stop_pct}% diaktifkan pada {norm_symbol}."
                 elif req.action_type == "enable_whale_radar":
                     state.use_whale_radar = 1
-                    applied_message = f"Whale Radar diaktifkan pada {req.symbol}."
+                    applied_message = f"Whale Radar diaktifkan pada {norm_symbol}."
                 elif req.action_type == "enable_dca":
                     state.use_dca = 1
                     state.dca_max_orders = int(params.get("dca_max_orders", 3))
                     state.dca_step_pct = float(params.get("dca_step_pct", 3.0))
-                    applied_message = f"DCA (max {state.dca_max_orders} order, step {state.dca_step_pct}%) diaktifkan pada {req.symbol}."
+                    applied_message = f"DCA (max {state.dca_max_orders} order, step {state.dca_step_pct}%) diaktifkan pada {norm_symbol}."
                 elif req.action_type == "enable_autotune":
                     state.use_autotune = 1
-                    applied_message = f"Autopilot 4 Jam diaktifkan pada {req.symbol}."
+                    applied_message = f"Autopilot 4 Jam diaktifkan pada {norm_symbol}."
                 elif req.action_type == "toggle_bot_active":
                     state.is_active = 0 if state.is_active == 1 else 1
-                    applied_message = f"Status bot {req.symbol} diubah menjadi {'AKTIF' if state.is_active == 1 else 'NONAKTIF'}."
+                    applied_message = f"Status bot {norm_symbol} diubah menjadi {'AKTIF' if state.is_active == 1 else 'NONAKTIF'}."
                 elif req.action_type == "deactivate_coin":
                     if (state.entry_price or 0.0) > 0:
-                        raise HTTPException(status_code=400, detail=f"{req.symbol} sedang memegang posisi terbuka dan tidak boleh dinonaktifkan.")
+                        raise HTTPException(status_code=400, detail=f"{norm_symbol} sedang memegang posisi terbuka dan tidak boleh dinonaktifkan.")
                     state.is_active = 0
-                    applied_message = f"Koin {req.symbol} dinonaktifkan sementara."
+                    applied_message = f"Koin {norm_symbol} dinonaktifkan sementara."
                 elif req.action_type == "delete_coin":
                     if (state.entry_price or 0.0) > 0:
-                        raise HTTPException(status_code=400, detail=f"{req.symbol} sedang memegang posisi terbuka dan tidak boleh dihapus.")
+                        raise HTTPException(status_code=400, detail=f"{norm_symbol} sedang memegang posisi terbuka dan tidak boleh dihapus.")
                     db.delete(state)
-                    applied_message = f"Koin {req.symbol} dihapus dari portofolio."
+                    applied_message = f"Koin {norm_symbol} dihapus dari portofolio."
                 elif req.action_type in ("adjust_tp_sl", "apply_ai_config"):
                     has_pos = (state.entry_price or 0.0) > 0
                     if not has_pos:
@@ -2018,9 +2090,28 @@ def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(v
                             state.trailing_stop_pct = float(params["trailing_stop_pct"])
                     if params.get("use_whale_radar"):
                         state.use_whale_radar = 1
-                    applied_message = f"Konfigurasi AI untuk {req.symbol} diterapkan ({state.strategy}, TP {state.take_profit_pct}% / SL {state.stop_loss_pct}%)."
+                    applied_message = f"Konfigurasi AI untuk {norm_symbol} diterapkan ({state.strategy}, TP {state.take_profit_pct}% / SL {state.stop_loss_pct}%)."
                 else:
-                    applied_message = f"Aksi {req.action_type} dicatat."
+                    applied_message = ""
+            else:
+                if req.action_type == "delete_coin":
+                    applied_message = f"Koin {norm_symbol} sudah tidak ada di portofolio; usulan dibersihkan."
+                elif req.action_type == "deactivate_coin":
+                    applied_message = f"Koin {norm_symbol} tidak aktif di Bot Management; usulan dibersihkan."
+                else:
+                    applied_message = ""
+
+            if not applied_message:
+                directive_text = (req.summary or "").strip() or f"Aksi {req.action_type}"
+                db.add(AgentMemory(
+                    user_id=user_id,
+                    symbol=norm_symbol,
+                    agent_role=req.role,
+                    memory_type="decision_outcome",
+                    outcome="APPROVED",
+                    lesson=f"[Arahan Disetujui - {req.role}] {directive_text[:280]}",
+                ))
+                applied_message = f"Arahan {req.role} untuk {norm_symbol} disetujui dan diteruskan ke tim agen AI."
 
             db.add(Notification(
                 user_id=user_id,
@@ -2028,9 +2119,10 @@ def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(v
                 type="success",
             ))
 
+        _remove_resolved_war_room_rec(db, user_id, norm_symbol, req.action_type, rec_id=req.rec_id)
         db.add(OfficeDecisionLog(
             user_id=user_id,
-            symbol=req.symbol,
+            symbol=norm_symbol,
             role=req.role,
             action_type=req.action_type,
             summary=req.summary or applied_message,

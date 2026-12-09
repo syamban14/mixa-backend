@@ -1462,10 +1462,12 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
         db_session.commit()
         return report
 
-    def _norm_sym(s: str) -> str:
-        val = (s or "").strip().upper()
+    def _norm_sym(s: str, allow_portfolio: bool = False) -> str:
+        val = (s or "").strip().upper().replace("_", "/")
         if not val:
             return ""
+        if val in ("PORTFOLIO", "PORTFOLIO/IDR", "ALL", "-"):
+            return "PORTFOLIO" if allow_portfolio else ""
         if "/" not in val:
             val = f"{val}/IDR"
         return val
@@ -1739,7 +1741,7 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
     for idx, rec in enumerate((parsed.get("war_room_recommendations") or [])[:5]):
         if not isinstance(rec, dict):
             continue
-        r_sym = _norm_sym(rec.get("symbol") or "PORTFOLIO")
+        r_sym = _norm_sym(rec.get("symbol") or "PORTFOLIO", allow_portfolio=True) or "PORTFOLIO"
         r_role = str(rec.get("role") or "AI Fund Manager").strip()
         r_action = str(rec.get("action_type") or "apply_ai_config").strip()
         r_sev = str(rec.get("severity") or "medium").lower()
