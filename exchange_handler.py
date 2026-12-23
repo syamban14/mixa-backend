@@ -5,9 +5,13 @@ import requests
 import time
 import threading
 import hashlib
+import hmac
 import math
 import os
+import re
+import datetime
 from contextlib import contextmanager
+from urllib.parse import urlencode
 
 try:
     import fcntl
@@ -449,14 +453,17 @@ def compute_weighted_entry_from_trades(
     for idx, t in enumerate(trades or []):
         if not isinstance(t, dict):
             continue
-        side = str(t.get("type") or t.get("side") or "").strip().lower()
+        side = str(t.get("side") or t.get("type") or "").strip().lower()
+        if not side and "isBuyer" in t:
+            side = "buy" if bool(t.get("isBuyer")) else "sell"
         if side not in ("buy", "sell"):
             continue
-        raw_qty = t.get(base_l)
-        if raw_qty is None:
-            raw_qty = t.get(base_u)
-        if raw_qty is None:
-            raw_qty = t.get("amount")
+        raw_qty = None
+        for qty_key in (base_l, base_u, "qty", "amount", "executedQty", "quantity"):
+            cand = t.get(qty_key)
+            if cand is not None and str(cand).strip() != "":
+                raw_qty = cand
+                break
         try:
             qty = float(raw_qty or 0.0)
             price = float(t.get("price") or 0.0)
@@ -465,20 +472,40 @@ def compute_weighted_entry_from_trades(
         if qty <= 0.0 or price <= 0.0:
             continue
 
-        raw_ts = t.get("trade_time") or t.get("timestamp") or t.get("date") or 0
+        raw_ts = (
+            t.get("trade_time")
+            or t.get("time")
+            or t.get("timestamp")
+            or t.get("transactTime")
+            or t.get("date")
+            or 0
+        )
         try:
             ts_num = float(raw_ts or 0.0)
         except (TypeError, ValueError):
             ts_num = 0.0
         trade_time = (ts_num / 1000.0) if ts_num > 1e11 else ts_num
 
-        raw_tid = t.get("trade_id") or t.get("tid") or t.get("id") or idx
+        raw_tid = None
+        for tid_key in ("trade_id", "tradeId", "tid", "id"):
+            cand = t.get(tid_key)
+            if cand is not None and str(cand).strip() != "":
+                raw_tid = cand
+                break
+        if raw_tid is None:
+            raw_tid = idx
         try:
             tid_num = int(str(raw_tid))
         except (TypeError, ValueError):
             tid_num = idx
 
-        order_id = str(t.get("order_id") or t.get("order") or f"t_{tid_num}")
+        raw_oid = None
+        for oid_key in ("order_id", "orderId", "order"):
+            cand = t.get(oid_key)
+            if cand is not None and str(cand).strip() != "":
+                raw_oid = cand
+                break
+        order_id = str(raw_oid) if raw_oid is not None else f"t_{tid_num}"
         parsed.append({
             "side": side,
             "qty": qty,
@@ -559,6 +586,178 @@ def compute_weighted_entry_from_trades(
     }
 
 
+def _parse_rupiah_nominal(raw) -> float:
+    """Parse string nominal Rupiah (mis. 'Rp 50,000', 'Rp 40.633', 'Rp 1.250.000,50') menjadi float IDR."""
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if val > 0.0 else 0.0
+    if not isinstance(raw, str):
+        return 0.0
+    s = raw.strip()
+    if not s:
+        return 0.0
+    # Hapus prefiks/sufiks Rupiah
+    cleaned = re.sub(r"(?i)\b(?:rp\.?|idr)\b", "", s).strip()
+    cleaned = cleaned.lstrip(".").strip()
+    # Tolak jika masih mengandung huruf (mis. '0.0014 ETH') atau karakter negatif
+    if not cleaned or re.search(r"[a-zA-Z-]", cleaned):
+        return 0.0
+    # Ambil hanya digit, koma, dan titik
+    num_str = re.sub(r"[^0-9.,]", "", cleaned)
+    if not num_str or not any(ch.isdigit() for ch in num_str):
+        return 0.0
+
+    has_dot = "." in num_str
+    has_comma = "," in num_str
+    try:
+        if has_dot and has_comma:
+            if num_str.rfind(".") > num_str.rfind(","):
+                # Format EN: 1,250,000.50
+                val = float(num_str.replace(",", ""))
+            else:
+                # Format ID: 1.250.000,50
+                val = float(num_str.replace(".", "").replace(",", "."))
+        elif has_comma:
+            parts = num_str.split(",")
+            if len(parts) > 2 or (
+                len(parts) == 2
+                and len(parts[1]) == 3
+                and parts[0].isdigit()
+                and parts[1].isdigit()
+                and int(parts[0]) > 0
+            ):
+                val = float(num_str.replace(",", ""))
+            else:
+                val = float(num_str.replace(",", "."))
+        elif has_dot:
+            parts = num_str.split(".")
+            if len(parts) > 2 or (
+                len(parts) == 2
+                and len(parts[1]) == 3
+                and parts[0].isdigit()
+                and parts[1].isdigit()
+                and int(parts[0]) > 0
+            ):
+                val = float(num_str.replace(".", ""))
+            else:
+                val = float(num_str)
+        else:
+            val = float(num_str)
+    except (TypeError, ValueError):
+        return 0.0
+    return val if val > 0.0 else 0.0
+
+
+def compute_weighted_entry_from_db_trades(
+    db_trades: list,
+    current_price: float = 0.0,
+) -> dict:
+    """
+    Tier 2 Fallback: Rekonstruksi harga beli rata-rata tertimbang (WAC) dari tabel lokal TradeHistory.
+    Mengambil semua baris BUY (termasuk 'BUY (DCA ...)') SETELAH SELL terakhir secara kronologis,
+    menyaring harga buy yang tidak valid/tercemar, dan menghitung harmonic/cost-weighted average price:
+        WAC = sum(weight) / sum(weight / price)
+    """
+    cur_p = max(0.0, float(current_price or 0.0))
+    rows = []
+    for idx, row in enumerate(db_trades or []):
+        if isinstance(row, dict):
+            action = row.get("action")
+            price = row.get("price")
+            nominal = row.get("nominal")
+            ts_raw = row.get("timestamp")
+            row_id = row.get("id")
+        else:
+            action = getattr(row, "action", None)
+            price = getattr(row, "price", None)
+            nominal = getattr(row, "nominal", None)
+            ts_raw = getattr(row, "timestamp", None)
+            row_id = getattr(row, "id", None)
+
+        ts_epoch = 0.0
+        if isinstance(ts_raw, datetime.datetime):
+            if ts_raw.tzinfo is not None:
+                ts_epoch = max(0.0, ts_raw.timestamp())
+            else:
+                # TradeHistory.timestamp disimpan dalam WIB naive (UTC+7)
+                ts_epoch = max(0.0, (ts_raw - datetime.datetime(1970, 1, 1)).total_seconds() - (7 * 3600))
+        elif ts_raw is not None:
+            try:
+                ts_num = float(ts_raw)
+                ts_epoch = (ts_num / 1000.0) if ts_num > 1e11 else max(0.0, ts_num)
+            except (TypeError, ValueError):
+                ts_epoch = 0.0
+
+        try:
+            id_num = int(row_id) if row_id is not None else idx
+        except (TypeError, ValueError):
+            id_num = idx
+
+        rows.append({
+            "action": str(action or "").strip().upper(),
+            "price": price,
+            "nominal": nominal,
+            "ts": ts_epoch,
+            "id": id_num,
+            "idx": idx,
+        })
+
+    rows.sort(key=lambda r: (r["ts"], r["id"], r["idx"]))
+
+    open_buys = []
+    for r in rows:
+        act = r["action"]
+        if act.startswith("SELL"):
+            open_buys.clear()
+        elif act.startswith("BUY"):
+            open_buys.append(r)
+
+    total_weight = 0.0
+    total_qty_equiv = 0.0
+    valid_buy_count = 0
+    last_buy_time = 0.0
+
+    for b in open_buys:
+        try:
+            p = float(b["price"] or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if p <= 0.0:
+            continue
+        if cur_p > 0.0 and not (cur_p * 0.35 <= p <= cur_p * 2.0):
+            continue
+        w = _parse_rupiah_nominal(b["nominal"])
+        if w <= 0.0:
+            w = 1.0
+        total_weight += w
+        total_qty_equiv += (w / p)
+        valid_buy_count += 1
+        if b["ts"] > last_buy_time:
+            last_buy_time = b["ts"]
+
+    if valid_buy_count > 0 and total_weight > 0.0 and total_qty_equiv > 0.0:
+        avg_price = total_weight / total_qty_equiv
+        return {
+            "ok": True,
+            "entry_price": round(avg_price, 6),
+            "buy_trades_count": int(valid_buy_count),
+            "dca_orders_est": max(0, valid_buy_count - 1),
+            "last_buy_time": float(last_buy_time),
+            "trades_checked": len(rows),
+            "source": "local_trade_history",
+        }
+
+    return {
+        "ok": True,
+        "entry_price": 0.0,
+        "buy_trades_count": 0,
+        "dca_orders_est": 0,
+        "last_buy_time": 0.0,
+        "trades_checked": len(rows),
+        "source": "local_trade_history",
+    }
+
+
 def reconcile_position_entry_price(
     state,
     total_coin_bal: float,
@@ -569,10 +768,14 @@ def reconcile_position_entry_price(
     allow_clear_zero_balance: bool = False,
     anomaly_pct: float = 25.0,
     cache_ttl_sec: float = 60.0,
+    local_trades: list = None,
 ) -> dict:
     """
-    Sinkronisasi & self-healing otomatis untuk entry_price / total_idr_invested pada BotState
-    berdasarkan saldo aktual & Indodax tradeHistory (tanpa mengubah skema DB).
+    Sinkronisasi & self-healing 3-tier otomatis untuk entry_price / total_idr_invested pada BotState
+    (tanpa mengubah skema DB):
+      - Tier 1: Indodax Trade API v2 (/api/v2/myTrades)
+      - Tier 2: Fallback tabel lokal TradeHistory (bekerja meski API key legacy v1 ditolak v2)
+      - Tier 3: Failsafe korupsi ekstrem (>2.0x atau <0.35x harga pasar) reset ke harga pasar
     """
     bal = max(0.0, float(total_coin_bal or 0.0))
     cur_p = max(0.0, float(current_price or 0.0))
@@ -610,6 +813,44 @@ def reconcile_position_entry_price(
             return {"changed": True, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "synced_total_invested"}
         return {"changed": False, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "healthy"}
 
+    def _apply_synced_entry(synced_data: dict, reason_tag: str, source_label: str) -> dict:
+        synced_ep = float(synced_data["entry_price"])
+        diff_pct = (abs(cur_ep - synced_ep) / synced_ep) if cur_ep > 0.0 else 1.0
+        if missing_entry or diff_pct > 0.02 or invested_mismatch:
+            old_ep = cur_ep
+            state.entry_price = synced_ep
+            state.total_idr_invested = round(bal * synced_ep, 2)
+
+            cur_hi = float(getattr(state, "highest_price_since_buy", 0.0) or 0.0)
+            if missing_entry or cur_hi <= 0.0 or cur_hi > max(synced_ep, cur_p) * 1.25 or cur_hi < synced_ep:
+                state.highest_price_since_buy = max(synced_ep, cur_p)
+
+            synced_ts = float(synced_data.get("last_buy_time") or 0.0)
+            if (float(getattr(state, "last_buy_time", 0.0) or 0.0) <= 0.0) and synced_ts > 0.0:
+                state.last_buy_time = synced_ts
+
+            if old_ep > synced_ep * 1.15:
+                state.dca_completed_orders = int(synced_data.get("dca_orders_est") or 0)
+
+            if old_ep > 0.0 and diff_pct > 0.02:
+                logging.warning(
+                    f"[SELF-HEAL] [{symbol}] entry_price dikoreksi Rp {old_ep:,.2f} -> Rp {synced_ep:,.2f} "
+                    f"(saldo {bal:.8f}, sumber: {source_label})"
+                )
+            return {
+                "changed": True,
+                "healed": True,
+                "old_entry_price": old_ep,
+                "new_entry_price": synced_ep,
+                "reason": reason_tag,
+            }
+
+        if cur_inv <= 0.0 or invested_mismatch:
+            state.total_idr_invested = round(bal * cur_ep, 2)
+            return {"changed": True, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "aligned_total_invested"}
+        return {"changed": False, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "already_consistent"}
+
+    # Tier 1: Indodax Trade API v2 (/api/v2/myTrades)
     can_call_exchange = (
         indodax_executor is not None
         and not (getattr(indodax_executor, "dry_run", True) and not getattr(indodax_executor, "api_key", ""))
@@ -625,41 +866,32 @@ def reconcile_position_entry_price(
             cache_ttl_sec=cache_ttl_sec,
         )
         if synced.get("ok") and float(synced.get("entry_price") or 0.0) > 0.0:
-            synced_ep = float(synced["entry_price"])
-            diff_pct = (abs(cur_ep - synced_ep) / synced_ep) if cur_ep > 0.0 else 1.0
-            if missing_entry or diff_pct > 0.02 or invested_mismatch:
-                old_ep = cur_ep
-                state.entry_price = synced_ep
-                state.total_idr_invested = round(bal * synced_ep, 2)
+            return _apply_synced_entry(synced, "synced_from_trade_history", "Indodax v2 myTrades")
 
-                cur_hi = float(getattr(state, "highest_price_since_buy", 0.0) or 0.0)
-                if missing_entry or cur_hi <= 0.0 or cur_hi > max(synced_ep, cur_p) * 1.25 or cur_hi < synced_ep:
-                    state.highest_price_since_buy = max(synced_ep, cur_p)
+    # Tier 2: Local PostgreSQL TradeHistory fallback
+    if local_trades:
+        db_synced = compute_weighted_entry_from_db_trades(local_trades, current_price=cur_p)
+        if db_synced.get("ok") and float(db_synced.get("entry_price") or 0.0) > 0.0:
+            return _apply_synced_entry(db_synced, "synced_from_local_trade_history", "local TradeHistory DB")
 
-                synced_ts = float(synced.get("last_buy_time") or 0.0)
-                if (float(getattr(state, "last_buy_time", 0.0) or 0.0) <= 0.0) and synced_ts > 0.0:
-                    state.last_buy_time = synced_ts
-
-                if old_ep > synced_ep * 1.15:
-                    state.dca_completed_orders = int(synced.get("dca_orders_est") or 0)
-
-                if old_ep > 0.0 and diff_pct > 0.02:
-                    logging.warning(
-                        f"[SELF-HEAL] [{symbol}] entry_price dikoreksi Rp {old_ep:,.2f} -> Rp {synced_ep:,.2f} "
-                        f"(saldo {bal:.8f}, sumber: Indodax tradeHistory)"
-                    )
-                return {
-                    "changed": True,
-                    "healed": True,
-                    "old_entry_price": old_ep,
-                    "new_entry_price": synced_ep,
-                    "reason": "synced_from_trade_history",
-                }
-
-            if cur_inv <= 0.0 or invested_mismatch:
-                state.total_idr_invested = round(bal * cur_ep, 2)
-                return {"changed": True, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "aligned_total_invested"}
-            return {"changed": False, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "already_consistent"}
+    # Tier 3: Extreme Corruption Failsafe (>2.0x atau <0.35x harga pasar)
+    if cur_ep > 0.0 and (cur_ep > cur_p * 2.0 or cur_ep < cur_p * 0.35):
+        old_ep = cur_ep
+        state.entry_price = cur_p
+        state.total_idr_invested = round(bal * cur_p, 2)
+        state.highest_price_since_buy = cur_p
+        state.dca_completed_orders = 0
+        logging.warning(
+            f"[SELF-HEAL][FAILSAFE] [{symbol}] entry_price terkorupsi ekstrem Rp {old_ep:,.2f} vs pasar Rp {cur_p:,.2f} "
+            f"({old_ep / cur_p:.2f}x) — di-reset ke harga pasar Rp {cur_p:,.2f} (saldo {bal:.8f})"
+        )
+        return {
+            "changed": True,
+            "healed": True,
+            "old_entry_price": old_ep,
+            "new_entry_price": cur_p,
+            "reason": "reset_corrupted_entry_to_market",
+        }
 
     if cur_ep > 0.0 and (cur_inv <= 0.0 or invested_mismatch):
         state.total_idr_invested = round(bal * cur_ep, 2)
@@ -764,6 +996,7 @@ class BinanceHandler:
 class IndodaxHandler:
     def __init__(self, api_key: str, secret_key: str, dry_run: bool = True):
         self.api_key = api_key or ""
+        self.secret_key = secret_key or ""
         self.exchange = ccxt.indodax({
             'apiKey': api_key,
             'secret': secret_key,
@@ -1189,12 +1422,15 @@ class IndodaxHandler:
         force_refresh: bool = False,
         cache_ttl_sec: float = 60.0,
     ) -> dict:
-        """Mengambil riwayat eksekusi trade (tradeHistory) resmi Indodax per pair dengan cache & nonce lock."""
+        """Mengambil riwayat eksekusi trade resmi Indodax Trade API v2 (/api/v2/myTrades) dengan HMAC-SHA256 & cache."""
         norm_sym = (symbol or "").strip().upper()
         if not norm_sym or "/" not in norm_sym:
             return {"ok": False, "trades": [], "fetched_at": 0.0, "error": "Invalid symbol"}
         if self.dry_run and not self.api_key:
             return {"ok": True, "trades": [], "fetched_at": time.time(), "error": ""}
+        secret_key = self.secret_key or getattr(self.exchange, "secret", "") or ""
+        if not self.api_key or not secret_key:
+            return {"ok": False, "trades": [], "fetched_at": 0.0, "error": "Missing API credentials"}
 
         cache_key = (self.api_key or "", norm_sym)
         now = time.time()
@@ -1202,11 +1438,18 @@ class IndodaxHandler:
             with _KEY_LOCKS_GUARD:
                 cached = _TRADE_HISTORY_CACHE.get(cache_key)
                 if cached and (now - float(cached.get("fetched_at") or 0.0) < cache_ttl_sec):
+                    if cached.get("ok", True):
+                        return {
+                            "ok": True,
+                            "trades": [dict(t) for t in (cached.get("trades") or [])],
+                            "fetched_at": float(cached.get("fetched_at") or 0.0),
+                            "error": "",
+                        }
                     return {
-                        "ok": True,
-                        "trades": [dict(t) for t in (cached.get("trades") or [])],
+                        "ok": False,
+                        "trades": [],
                         "fetched_at": float(cached.get("fetched_at") or 0.0),
-                        "error": "",
+                        "error": str(cached.get("error") or "cached_error"),
                     }
 
         with _indodax_private_lock(self.api_key):
@@ -1215,50 +1458,108 @@ class IndodaxHandler:
                 with _KEY_LOCKS_GUARD:
                     cached = _TRADE_HISTORY_CACHE.get(cache_key)
                     if cached and (now - float(cached.get("fetched_at") or 0.0) < cache_ttl_sec):
+                        if cached.get("ok", True):
+                            return {
+                                "ok": True,
+                                "trades": [dict(t) for t in (cached.get("trades") or [])],
+                                "fetched_at": float(cached.get("fetched_at") or 0.0),
+                                "error": "",
+                            }
                         return {
-                            "ok": True,
-                            "trades": [dict(t) for t in (cached.get("trades") or [])],
+                            "ok": False,
+                            "trades": [],
                             "fetched_at": float(cached.get("fetched_at") or 0.0),
-                            "error": "",
+                            "error": str(cached.get("error") or "cached_error"),
                         }
 
-            pair_id = norm_sym.replace("/", "_").lower()
-            try:
-                if getattr(self.exchange, "markets", None) and norm_sym in self.exchange.markets:
-                    pair_id = self.exchange.market(norm_sym).get("id") or pair_id
-            except Exception:
-                pass
-
-            params = {
-                "pair": pair_id,
-                "count": min(1000, max(10, int(count or 500))),
-                "order": "desc",
-            }
+            v2_symbol = norm_sym.replace("/", "").replace("_", "").lower()
+            limit_val = min(1000, max(10, int(count or 500)))
             last_err = None
-            resp = None
+            payload = None
+
             for attempt in range(2):
                 try:
-                    if hasattr(self.exchange, "private_post_tradehistory"):
-                        resp = self.exchange.private_post_tradehistory(params)
-                    else:
-                        resp = self.exchange.privatePostTradeHistory(params)
-                    if isinstance(resp, dict) and str(resp.get("success", "1")) == "0":
-                        raise RuntimeError(str(resp.get("error") or resp))
+                    ts_ms = int(time.time() * 1000)
+                    query_params = sorted([
+                        ("limit", str(limit_val)),
+                        ("recvWindow", "5000"),
+                        ("symbol", v2_symbol),
+                        ("timestamp", str(ts_ms)),
+                    ], key=lambda kv: kv[0])
+                    query_str = urlencode(query_params)
+                    signature = hmac.new(
+                        secret_key.encode("utf-8"),
+                        query_str.encode("utf-8"),
+                        hashlib.sha256,
+                    ).hexdigest()
+                    headers = {
+                        "X-APIKEY": self.api_key,
+                        "Sign": signature,
+                    }
+                    url = f"https://tapi.indodax.com/api/v2/myTrades?{query_str}"
+                    resp = requests.get(url, headers=headers, timeout=10)
+                    if resp.status_code >= 400:
+                        err_detail = f"HTTP {resp.status_code}"
+                        try:
+                            err_json = resp.json()
+                            if isinstance(err_json, dict):
+                                err_msg = err_json.get("error") or err_json.get("msg") or err_json.get("message")
+                                if err_msg:
+                                    err_detail = f"HTTP {resp.status_code}: {err_msg}"
+                        except Exception:
+                            if getattr(resp, "text", ""):
+                                err_detail = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                        raise RuntimeError(err_detail)
+
+                    parsed = resp.json()
+                    if isinstance(parsed, dict):
+                        if str(parsed.get("success", "1")) == "0":
+                            raise RuntimeError(str(parsed.get("error") or parsed.get("message") or parsed))
+                        if parsed.get("error") and "return" not in parsed and "data" not in parsed and "trades" not in parsed:
+                            raise RuntimeError(str(parsed.get("error")))
+                    elif not isinstance(parsed, list):
+                        raise RuntimeError(f"Unexpected v2 response type: {type(parsed).__name__}")
+
+                    payload = parsed
                     last_err = None
                     break
                 except Exception as e:
                     last_err = e
-                    if attempt == 0 and "nonce" in str(e).lower():
+                    err_l = str(e).lower()
+                    if attempt == 0 and any(tok in err_l for tok in ("timestamp", "recvwindow", "nonce")):
                         time.sleep(0.2)
                         continue
                     break
 
-            if last_err is not None or not isinstance(resp, dict):
-                logging.warning(f"[{norm_sym}] Gagal mengambil Indodax tradeHistory: {last_err}")
-                return {"ok": False, "trades": [], "fetched_at": 0.0, "error": str(last_err)}
+            if last_err is not None or payload is None:
+                err_str = str(last_err or "empty_response")
+                logging.warning(f"[{norm_sym}] Gagal mengambil Indodax v2 myTrades: {err_str}")
+                fetched_at = time.time()
+                if self.api_key:
+                    with _KEY_LOCKS_GUARD:
+                        _TRADE_HISTORY_CACHE[cache_key] = {
+                            "ok": False,
+                            "trades": [],
+                            "fetched_at": fetched_at,
+                            "error": err_str,
+                        }
+                return {"ok": False, "trades": [], "fetched_at": fetched_at, "error": err_str}
 
-            ret = resp.get("return") if isinstance(resp.get("return"), dict) else {}
-            raw_trades = ret.get("trades") or []
+            raw_trades = []
+            if isinstance(payload, list):
+                raw_trades = payload
+            elif isinstance(payload, dict):
+                if isinstance(payload.get("return"), dict) and "trades" in payload["return"]:
+                    raw_trades = payload["return"].get("trades") or []
+                elif "data" in payload:
+                    data_val = payload.get("data")
+                    if isinstance(data_val, dict) and "trades" in data_val:
+                        raw_trades = data_val.get("trades") or []
+                    else:
+                        raw_trades = data_val or []
+                elif "trades" in payload:
+                    raw_trades = payload.get("trades") or []
+
             if isinstance(raw_trades, dict):
                 trades_list = [v for v in raw_trades.values() if isinstance(v, dict)]
             elif isinstance(raw_trades, list):
@@ -1270,8 +1571,10 @@ class IndodaxHandler:
             if self.api_key:
                 with _KEY_LOCKS_GUARD:
                     _TRADE_HISTORY_CACHE[cache_key] = {
+                        "ok": True,
                         "trades": [dict(t) for t in trades_list],
                         "fetched_at": fetched_at,
+                        "error": "",
                     }
             return {"ok": True, "trades": trades_list, "fetched_at": fetched_at, "error": ""}
 

@@ -1,9 +1,13 @@
+import datetime
+import hashlib
+import hmac
 import json
 import os
 import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qsl, urlparse
 
 import pandas as pd
 from fastapi import HTTPException
@@ -15,11 +19,14 @@ import main
 from database import AppConfig, Base, BotState, TradeHistory
 from exchange_handler import (
     IndodaxHandler,
+    _parse_rupiah_nominal,
     build_persisted_balances_payload,
     compute_net_realized_pnl_pct,
     compute_weighted_average_entry,
+    compute_weighted_entry_from_db_trades,
     compute_weighted_entry_from_trades,
     extract_indodax_fill_metadata,
+    invalidate_balance_cache,
     reconcile_position_entry_price,
 )
 
@@ -737,35 +744,337 @@ class TestEntryPriceSyncAndSelfHeal(unittest.TestCase):
             self.assertIn(mem_key, main.pending_buy_order_times)
             db2.close()
 
-    def test_indodax_handler_get_trade_history_cache_and_nonce_retry(self):
-        """Uji IndodaxHandler.get_trade_history & sync_average_entry_price (nonce retry + cache + invalidation)."""
-        handler = IndodaxHandler(api_key="cache-test-key", secret_key="cache-test-sec", dry_run=False)
-        calls = {"n": 0}
+    def test_indodax_handler_v2_mytrades_hmac_signing_parsing_and_cache(self):
+        """Uji Indodax Trade API v2 (/api/v2/myTrades): HMAC-SHA256 sorted params, camelCase parsing, retry, & cache (sukses & gagal)."""
+        api_key = "v2-test-key"
+        secret_key = "v2-test-secret"
+        invalidate_balance_cache(api_key)
+        handler = IndodaxHandler(api_key=api_key, secret_key=secret_key, dry_run=False)
+        calls = {"n": 0, "urls": [], "headers": []}
 
-        def fake_tradehistory(params):
+        class FakeResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+                self.text = json.dumps(payload)
+
+            def json(self):
+                return self._payload
+
+        def fake_get(url, headers=None, timeout=10):
             calls["n"] += 1
-            if calls["n"] == 1:
-                raise RuntimeError("Invalid nonce")
-            return {
-                "success": 1,
-                "return": {
-                    "trades": [
-                        {"trade_id": "10", "order_id": "o1", "type": "buy", "eth": "0.00144794", "price": "28050000", "trade_time": "1760000100"}
-                    ]
-                },
-            }
+            calls["urls"].append(url)
+            calls["headers"].append(dict(headers or {}))
+            parsed = urlparse(url)
+            self.assertEqual(parsed.scheme, "https")
+            self.assertEqual(parsed.netloc, "tapi.indodax.com")
+            self.assertEqual(parsed.path, "/api/v2/myTrades")
+            # Verifikasi query params terurut alfabetis & HMAC-SHA256 Sign akurat
+            q_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+            keys = [k for k, _ in q_pairs]
+            self.assertEqual(keys, sorted(keys))
+            self.assertEqual(dict(q_pairs)["symbol"], "ethidr")
+            self.assertEqual(dict(q_pairs)["recvWindow"], "5000")
+            self.assertEqual(dict(q_pairs)["limit"], "500")
+            expected_sig = hmac.new(
+                secret_key.encode("utf-8"),
+                parsed.query.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            self.assertEqual(headers["X-APIKEY"], api_key)
+            self.assertEqual(headers["Sign"], expected_sig)
 
-        handler.exchange.private_post_tradehistory = fake_tradehistory
-        with patch("exchange_handler.time.sleep", return_value=None):
-            res1 = handler.sync_average_entry_price("ETH/IDR", 0.00144794, current_price=28063000.0)
+            if calls["n"] == 1:
+                return FakeResp(400, {"error": "Timestamp outside recvWindow"})
+            # Format v2 camelCase di dalam wrapper "data"
+            return FakeResp(200, {
+                "data": [
+                    {
+                        "tradeId": "9002",
+                        "orderId": "5002",
+                        "side": "BUY",
+                        "qty": "0.00050000",
+                        "price": "27500000",
+                        "time": 1760000200000,
+                    },
+                    {
+                        "tradeId": "9001",
+                        "orderId": "5001",
+                        "side": "buy",
+                        "qty": "0.00100000",
+                        "price": "28500000",
+                        "time": 1760000100000,
+                    },
+                ]
+            })
+
+        with patch("exchange_handler.requests.get", side_effect=fake_get), \
+             patch("exchange_handler.time.sleep", return_value=None):
+            res1 = handler.sync_average_entry_price("ETH/IDR", 0.0015, current_price=28063000.0)
             self.assertTrue(res1["ok"])
-            self.assertAlmostEqual(res1["entry_price"], 28050000.0, places=2)
-            self.assertEqual(calls["n"], 2)  # 1 nonce fail + 1 retry success
+            expected_wac = (0.001 * 28500000.0 + 0.0005 * 27500000.0) / 0.0015
+            self.assertAlmostEqual(res1["entry_price"], expected_wac, delta=1.0)
+            self.assertEqual(res1["dca_orders_est"], 1)
+            self.assertEqual(res1["last_buy_time"], 1760000200.0)
+            self.assertEqual(calls["n"], 2)  # 1 timestamp fail + 1 retry success
 
             # Panggilan kedua dalam TTL memakai cache (calls tetap 2)
-            res2 = handler.sync_average_entry_price("ETH/IDR", 0.00144794, current_price=28063000.0)
-            self.assertAlmostEqual(res2["entry_price"], 28050000.0, places=2)
+            res2 = handler.sync_average_entry_price("ETH/IDR", 0.0015, current_price=28063000.0)
+            self.assertAlmostEqual(res2["entry_price"], expected_wac, delta=1.0)
             self.assertEqual(calls["n"], 2)
+
+        # Uji top-level list JSON response
+        invalidate_balance_cache(api_key)
+        with patch("exchange_handler.requests.get", return_value=FakeResp(200, [
+            {"tradeId": "701", "orderId": "o7", "side": "BUY", "qty": "0.00144794", "price": "28096000", "time": 1760000300000}
+        ])):
+            res_list = handler.sync_average_entry_price("ETH/IDR", 0.00144794, current_price=28063000.0, force_refresh=True)
+            self.assertTrue(res_list["ok"])
+            self.assertAlmostEqual(res_list["entry_price"], 28096000.0, places=2)
+
+        # Uji kegagalan legacy v1 key (HTTP 401): fail gracefully & di-cache dalam TTL (anti-spam)
+        v1_key = "legacy-v1-key"
+        invalidate_balance_cache(v1_key)
+        v1_handler = IndodaxHandler(api_key=v1_key, secret_key="legacy-sec", dry_run=False)
+        err_calls = {"n": 0}
+
+        def fake_401(url, headers=None, timeout=10):
+            err_calls["n"] += 1
+            return FakeResp(401, {"error": "Invalid API key for v2"})
+
+        with patch("exchange_handler.requests.get", side_effect=fake_401):
+            fail1 = v1_handler.get_trade_history("ETH/IDR", cache_ttl_sec=60.0)
+            self.assertFalse(fail1["ok"])
+            self.assertIn("401", fail1["error"])
+            self.assertEqual(err_calls["n"], 1)
+
+            # Panggilan kedua dalam TTL 60s harus memakai cached failure (tanpa HTTP call ulang)
+            fail2 = v1_handler.get_trade_history("ETH/IDR", cache_ttl_sec=60.0)
+            self.assertFalse(fail2["ok"])
+            self.assertEqual(err_calls["n"], 1)
+
+    def test_tier2_local_db_trade_history_fallback_heals_corrupted_eth(self):
+        """
+        Tier 2 Fallback: Ketika Indodax v2 API gagal (mis. legacy v1 key),
+        local PostgreSQL/SQLite TradeHistory menyembuhkan ETH/IDR 97.159.569,722 dengan WAC akurat:
+        - Mengabaikan BUY sebelum SELL terakhir
+        - Mem-parse 'Rp 50,000' & 'Rp 40.000' (koma & titik ribuan) + menyaring harga BUY tercemar
+        - Menghitung harmonic/cost-weighted WAC = sum(w) / sum(w / price)
+        """
+        self.assertAlmostEqual(_parse_rupiah_nominal("Rp 50,000"), 50000.0, places=2)
+        self.assertAlmostEqual(_parse_rupiah_nominal("Rp 40.633"), 40633.0, places=2)
+        self.assertAlmostEqual(_parse_rupiah_nominal("Rp 40.000"), 40000.0, places=2)
+        self.assertAlmostEqual(_parse_rupiah_nominal("Rp 1.250.000,50"), 1250000.5, places=2)
+        self.assertAlmostEqual(_parse_rupiah_nominal("Rp 1,250,000.25"), 1250000.25, places=2)
+        self.assertEqual(_parse_rupiah_nominal("0.0014 ETH"), 0.0)
+
+        base_t = datetime.datetime(2026, 4, 10, 10, 0, 0)
+        db = self.SessionLocal()
+        user_id = "v1user@test.local"
+        symbol = "ETH/IDR"
+        eth_bal = 0.00144794
+        market_p = 28063000.0
+
+        db.add_all([
+            # Round-trip lama sebelum SELL -> WAJIB diabaikan
+            TradeHistory(user_id=user_id, symbol=symbol, action="BUY", price=42000000.0, nominal="Rp 100,000", timestamp=base_t),
+            TradeHistory(user_id=user_id, symbol=symbol, action="SELL", price=43000000.0, nominal="0.0023 ETH", timestamp=base_t + datetime.timedelta(hours=1)),
+            # Posisi aktif baru setelah SELL terakhir
+            TradeHistory(user_id=user_id, symbol=symbol, action="BUY", price=29000000.0, nominal="Rp 50,000", timestamp=base_t + datetime.timedelta(hours=2)),
+            TradeHistory(user_id=user_id, symbol=symbol, action="BUY (DCA 1)", price=27000000.0, nominal="Rp 40.000", timestamp=base_t + datetime.timedelta(hours=3)),
+            # Baris tercemar (>2.0x harga pasar) -> WAJIB disaring
+            TradeHistory(user_id=user_id, symbol=symbol, action="BUY (DCA 2)", price=97000000.0, nominal="Rp 50,000", timestamp=base_t + datetime.timedelta(hours=4)),
+        ])
+        db.commit()
+
+        local_rows = (
+            db.query(TradeHistory)
+            .filter_by(user_id=user_id, symbol=symbol)
+            .order_by(TradeHistory.timestamp.asc(), TradeHistory.id.asc())
+            .all()
+        )
+        db_wac = compute_weighted_entry_from_db_trades(local_rows, current_price=market_p)
+        expected_wac = (50000.0 + 40000.0) / ((50000.0 / 29000000.0) + (40000.0 / 27000000.0))
+        self.assertTrue(db_wac["ok"])
+        self.assertAlmostEqual(db_wac["entry_price"], expected_wac, delta=1.0)
+        self.assertEqual(db_wac["buy_trades_count"], 2)
+        self.assertEqual(db_wac["dca_orders_est"], 1)
+
+        # Uji langsung lewat reconcile_position_entry_price saat Indodax v2 gagal
+        state = FakeState(
+            symbol=symbol,
+            current_price=market_p,
+            entry_price=97159569.722,
+            total_idr_invested=140681.23,
+            highest_price_since_buy=97159569.722,
+            dca_completed_orders=2,
+            last_buy_time=0.0,
+        )
+        failing_exec = MagicMock()
+        failing_exec.dry_run = False
+        failing_exec.api_key = "v1-key"
+        failing_exec.sync_average_entry_price.return_value = {"ok": False, "entry_price": 0.0, "error": "HTTP 401"}
+
+        res = reconcile_position_entry_price(
+            state,
+            total_coin_bal=eth_bal,
+            current_price=market_p,
+            indodax_executor=failing_exec,
+            local_trades=local_rows,
+        )
+        self.assertTrue(res["changed"])
+        self.assertTrue(res["healed"])
+        self.assertEqual(res["reason"], "synced_from_local_trade_history")
+        self.assertAlmostEqual(state.entry_price, expected_wac, delta=1.0)
+        self.assertAlmostEqual(state.total_idr_invested, round(eth_bal * state.entry_price, 2), places=2)
+        self.assertEqual(state.dca_completed_orders, 1)
+        self.assertGreater(state.last_buy_time, 0.0)
+
+        # Uji integrasi end-to-end lewat api._reconcile_user_states_entry_prices
+        bal_payload = build_persisted_balances_payload({
+            "free": {"IDR": 6574.0, "ETH": eth_bal},
+            "used": {"IDR": 0.0, "ETH": 0.0},
+            "total": {"IDR": 6574.0, "ETH": eth_bal},
+            "idr_free": 6574.0,
+            "idr_used": 0.0,
+            "idr_total": 6574.0,
+            "fetched_at": time.time(),
+        })
+        st_db = BotState(
+            user_id=user_id,
+            symbol=symbol,
+            is_active=1,
+            current_price=market_p,
+            balances=json.dumps(bal_payload),
+            entry_price=97159569.722,
+            highest_price_since_buy=97159569.722,
+            total_idr_invested=140681.23,
+            dca_completed_orders=2,
+        )
+        db.add_all([
+            AppConfig(user_id=user_id, key="INDODAX_API_KEY", value="v1-api-k"),
+            AppConfig(user_id=user_id, key="INDODAX_SECRET_KEY", value="v1-api-s"),
+            st_db,
+        ])
+        db.commit()
+
+        class FailingV2Indodax:
+            def __init__(self, api_key, secret_key, dry_run=False):
+                self.api_key = api_key
+                self.dry_run = dry_run
+
+            def sync_average_entry_price(self, *args, **kwargs):
+                return {"ok": False, "entry_price": 0.0, "error": "HTTP 401"}
+
+        with patch.object(api, "IndodaxHandler", FailingV2Indodax):
+            healed = api._reconcile_user_states_entry_prices(
+                db, user_id, [st_db], {"balances_payload": bal_payload}, force_trade_sync=False
+            )
+            self.assertEqual(len(healed), 1)
+            self.assertEqual(healed[0]["reason"], "synced_from_local_trade_history")
+            self.assertAlmostEqual(st_db.entry_price, expected_wac, delta=1.0)
+        db.close()
+
+    def test_tier3_extreme_corruption_failsafe_and_drawdown_preservation(self):
+        """
+        Tier 3 Failsafe:
+        1. Ketika Indodax v2 API & local TradeHistory sama-sama kosong/gagal, korupsi ekstrem
+           97.159.569,722 vs 28.063.000 (3.46x > 2.0x) WAJIB sembuh ke 28.063.000.
+        2. Korupsi ekstrem sisi bawah (5.000.000 vs 28.063.000 = 0.18x < 0.35x) juga WAJIB sembuh.
+        3. Posisi drawdown realistis -30% (40.000.000 vs 28.063.000 = 1.425x) dan profit +50%
+           (18.700.000 vs 28.063.000 = 0.666x) TIDAK BOLEH disentuh Tier 3!
+        """
+        eth_bal = 0.00144794
+        market_p = 28063000.0
+        failing_exec = MagicMock()
+        failing_exec.dry_run = False
+        failing_exec.api_key = "v1-key"
+        failing_exec.sync_average_entry_price.return_value = {"ok": False, "entry_price": 0.0, "error": "HTTP 401"}
+
+        # 1. Extreme high corruption (3.46x) -> reset ke market price
+        st_high = FakeState(
+            symbol="ETH/IDR",
+            current_price=market_p,
+            entry_price=97159569.722,
+            total_idr_invested=140681.23,
+            highest_price_since_buy=97159569.722,
+            dca_completed_orders=2,
+        )
+        res_hi = reconcile_position_entry_price(
+            st_high,
+            total_coin_bal=eth_bal,
+            current_price=market_p,
+            indodax_executor=failing_exec,
+            local_trades=[],
+        )
+        self.assertTrue(res_hi["changed"])
+        self.assertTrue(res_hi["healed"])
+        self.assertEqual(res_hi["reason"], "reset_corrupted_entry_to_market")
+        self.assertAlmostEqual(st_high.entry_price, market_p, places=2)
+        self.assertAlmostEqual(st_high.total_idr_invested, round(eth_bal * market_p, 2), places=2)
+        self.assertAlmostEqual(st_high.highest_price_since_buy, market_p, places=2)
+        self.assertEqual(st_high.dca_completed_orders, 0)
+
+        # 2. Extreme low corruption (0.18x < 0.35x) -> reset ke market price
+        st_low = FakeState(
+            symbol="ETH/IDR",
+            current_price=market_p,
+            entry_price=5000000.0,
+            total_idr_invested=round(eth_bal * 5000000.0, 2),
+            highest_price_since_buy=5000000.0,
+            dca_completed_orders=1,
+        )
+        res_lo = reconcile_position_entry_price(
+            st_low,
+            total_coin_bal=eth_bal,
+            current_price=market_p,
+            indodax_executor=failing_exec,
+            local_trades=[],
+        )
+        self.assertTrue(res_lo["changed"])
+        self.assertTrue(res_lo["healed"])
+        self.assertEqual(res_lo["reason"], "reset_corrupted_entry_to_market")
+        self.assertAlmostEqual(st_low.entry_price, market_p, places=2)
+
+        # 3. Realistic -30% drawdown (40.000.000 vs 28.063.000 = 1.425x) -> WAJIB dipertahankan!
+        st_dd = FakeState(
+            symbol="ETH/IDR",
+            current_price=market_p,
+            entry_price=40000000.0,
+            total_idr_invested=round(eth_bal * 40000000.0, 2),
+            highest_price_since_buy=40000000.0,
+            dca_completed_orders=1,
+        )
+        res_dd = reconcile_position_entry_price(
+            st_dd,
+            total_coin_bal=eth_bal,
+            current_price=market_p,
+            indodax_executor=failing_exec,
+            local_trades=[],
+        )
+        self.assertFalse(res_dd["healed"])
+        self.assertEqual(res_dd["reason"], "trade_history_unavailable")
+        self.assertAlmostEqual(st_dd.entry_price, 40000000.0, places=2)
+        self.assertEqual(st_dd.dca_completed_orders, 1)
+
+        # 4. Realistic +50% profit (18.700.000 vs 28.063.000 = 0.666x) -> WAJIB dipertahankan!
+        st_prof = FakeState(
+            symbol="ETH/IDR",
+            current_price=market_p,
+            entry_price=18700000.0,
+            total_idr_invested=round(eth_bal * 18700000.0, 2),
+            highest_price_since_buy=market_p,
+            dca_completed_orders=0,
+        )
+        res_prof = reconcile_position_entry_price(
+            st_prof,
+            total_coin_bal=eth_bal,
+            current_price=market_p,
+            indodax_executor=failing_exec,
+            local_trades=[],
+        )
+        self.assertFalse(res_prof["healed"])
+        self.assertAlmostEqual(st_prof.entry_price, 18700000.0, places=2)
 
     def test_main_initial_buy_fast_extra_fill_does_not_understate_entry_price(self):
         """

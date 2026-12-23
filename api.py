@@ -306,6 +306,12 @@ def _reconcile_user_states_entry_prices(
                         dry_run=False,
                     )
 
+            local_trades = (
+                db.query(TradeHistory)
+                .filter_by(user_id=user_id, symbol=st.symbol)
+                .order_by(TradeHistory.timestamp.asc(), TradeHistory.id.asc())
+                .all()
+            )
             res = reconcile_position_entry_price(
                 st,
                 bal,
@@ -314,6 +320,7 @@ def _reconcile_user_states_entry_prices(
                 force_trade_sync=force_trade_sync,
                 has_open_orders=False,
                 allow_clear_zero_balance=False,
+                local_trades=local_trades,
             )
             if res.get("changed"):
                 any_changed = True

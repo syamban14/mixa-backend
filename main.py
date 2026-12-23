@@ -441,6 +441,12 @@ def process_coin_for_user(user_id, symbol_indodax):
             has_open_buy = indodax_executor.has_open_orders(symbol_indodax)
 
             if balances_ok and (delta_qty * current_price_idr >= 1000.0) and (not has_open_buy or delta_qty * current_price_idr >= 10000.0):
+                local_trades_fill = (
+                    db_session.query(TradeHistory)
+                    .filter_by(user_id=user_id, symbol=symbol_indodax)
+                    .order_by(TradeHistory.timestamp.asc(), TradeHistory.id.asc())
+                    .all()
+                )
                 rec_fill = reconcile_position_entry_price(
                     state,
                     total_asset_bal,
@@ -449,8 +455,9 @@ def process_coin_for_user(user_id, symbol_indodax):
                     force_trade_sync=True,
                     has_open_orders=has_open_buy,
                     allow_clear_zero_balance=False,
+                    local_trades=local_trades_fill,
                 )
-                if not rec_fill.get("healed"):
+                if rec_fill.get("reason") != "synced_from_trade_history":
                     fallback_lp = float(bmeta.get("limit_price") or current_price_idr)
                     new_avg, new_qty, new_cost = compute_weighted_average_entry(
                         prev_qty,
@@ -503,13 +510,33 @@ def process_coin_for_user(user_id, symbol_indodax):
                 if (state.entry_price or 0.0) <= 0.0:
                     last_signals[mem_key] = "HOLD"
 
-        # Self-healing entry_price / total_idr_invested dari Indodax tradeHistory sebelum risiko & SL dievaluasi
+        # Self-healing entry_price / total_idr_invested (3-tier: Indodax v2 -> local TradeHistory -> extreme failsafe) sebelum risiko & SL dievaluasi
         if not DRY_RUN and balances_ok and mem_key not in pending_sell_order_times:
             has_open_ord_check = (mem_key in pending_buy_order_times) or (
                 estimated_total_value_idr < 1000.0
                 and (state.entry_price or 0.0) > 0.0
                 and indodax_executor.has_open_orders(symbol_indodax)
             )
+            cur_ep_check = float(state.entry_price or 0.0)
+            cur_inv_check = float(state.total_idr_invested or 0.0)
+            expected_inv_check = total_asset_bal * cur_ep_check
+            needs_local_trades = (
+                total_asset_bal > 0.0
+                and current_price_idr > 0.0
+                and estimated_total_value_idr >= 10000.0
+                and (
+                    cur_ep_check <= 0.0
+                    or cur_ep_check > current_price_idr * 1.25
+                    or cur_ep_check < current_price_idr * 0.75
+                    or (cur_inv_check > 0.0 and abs(cur_inv_check - expected_inv_check) / max(1.0, expected_inv_check) > 0.05)
+                )
+            )
+            local_trades = (
+                db_session.query(TradeHistory)
+                .filter_by(user_id=user_id, symbol=symbol_indodax)
+                .order_by(TradeHistory.timestamp.asc(), TradeHistory.id.asc())
+                .all()
+            ) if needs_local_trades else None
             rec_state = reconcile_position_entry_price(
                 state,
                 total_asset_bal,
@@ -518,6 +545,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                 force_trade_sync=False,
                 has_open_orders=has_open_ord_check,
                 allow_clear_zero_balance=True,
+                local_trades=local_trades,
             )
             if rec_state.get("changed"):
                 if rec_state.get("reason") == "cleared_empty_position":
