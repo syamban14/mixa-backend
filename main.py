@@ -16,7 +16,9 @@ from exchange_handler import (
     compute_net_realized_pnl_pct,
     compute_weighted_average_entry,
     get_btc_regime_status,
+    is_pair_in_maintenance,
     reconcile_position_entry_price,
+    sync_external_manual_sell_history,
 )
 from strategy import MovingAverageStrategy, RSIBreakoutStrategy, BollingerBandsStrategy, GridTradingStrategy, compute_rsi
 from database import init_db, BotState, TradeHistory, AppConfig, Notification, AgentCycleState, OfficeDecisionLog, get_wib_time
@@ -72,6 +74,7 @@ coin_entry_fee_pct = {}
 last_buy_skip_log_times = {}
 last_user_zero_coin_curate = {}
 last_order_err_notif_times = {}
+last_maint_notif_times = {}
 news_ai_lock = threading.Lock()
 latest_news = []
 
@@ -553,6 +556,50 @@ def process_coin_for_user(user_id, symbol_indodax):
                     last_signals[mem_key] = "HOLD"
                 db_session.commit()
 
+            # Catat penjualan manual eksternal di Indodax secara idempoten ke TradeHistory
+            if balances_ok and estimated_total_value_idr < 1000.0 and not has_open_ord_check:
+                man_sync = sync_external_manual_sell_history(
+                    db_session,
+                    user_id,
+                    state,
+                    current_price_idr,
+                    total_asset_bal,
+                    has_open_orders=False,
+                    old_entry_price=float(rec_state.get("old_entry_price") or 0.0) if rec_state.get("reason") == "cleared_empty_position" else 0.0,
+                    prev_invested_idr=float(rec_state.get("prev_total_idr_invested") or 0.0) if rec_state.get("reason") == "cleared_empty_position" else 0.0,
+                    indodax_executor=indodax_executor,
+                )
+                if man_sync.get("recorded") or man_sync.get("signal_cleared"):
+                    last_signals[mem_key] = "HOLD"
+                    db_session.commit()
+
+        # Guard maintenance pair Indodax (mis. DOGE sedang maintenance)
+        if not DRY_RUN:
+            maint = is_pair_in_maintenance(symbol_indodax)
+            if maint.get("is_maintenance") or maint.get("is_suspended"):
+                status_word = "suspended" if maint.get("is_suspended") else "maintenance"
+                logging.info(f"[{user_id}] [{symbol_indodax}] Pair sedang {status_word} di Indodax — sinyal HOLD & eksekusi ditunda.")
+                last_signals[mem_key] = "HOLD"
+                state.current_price = current_price_idr
+                state.signal = "HOLD"
+                state.mode = status_mode
+                state.mixa_insight = f"[{symbol_indodax}] Pair sedang {status_word} di Indodax — eksekusi BUY/SELL ditunda otomatis hingga normal."
+                if balances_ok:
+                    state.balances = json.dumps(build_persisted_balances_payload(bal_details))
+                df_history = df.tail(50).copy()
+                df_history = df_history.assign(timestamp=df_history['timestamp'].astype(str))
+                state.chart_data = df_history.to_json(orient='records')
+                state.last_update = get_wib_time()
+                if time.time() - last_maint_notif_times.get(mem_key, 0.0) >= 1800:
+                    db_session.add(Notification(
+                        user_id=user_id,
+                        message=f"[{symbol_indodax}] Pair sedang {status_word} di Indodax. Sinyal ditahan ke HOLD hingga normal.",
+                        type="warning",
+                    ))
+                    last_maint_notif_times[mem_key] = time.time()
+                db_session.commit()
+                return
+
         # Reset stale last_signals == "SELL" jika masih memegang posisi valid & tidak ada pending sell order
         if (
             balances_ok
@@ -763,6 +810,11 @@ def process_coin_for_user(user_id, symbol_indodax):
                 logging.info(f"[{user_id}] [{symbol_indodax}] Sinyal BUY ditahan (masa cooldown aktif).")
                 signal = "HOLD"
 
+        # Jangan tampilkan atau teruskan sinyal SELL jika tidak memegang posisi koin
+        if signal == "SELL" and not DRY_RUN and balances_ok and estimated_total_value_idr < 10000.0 and float(state.entry_price or 0.0) <= 0.0:
+            signal = "HOLD"
+            is_hard_risk_exit = False
+
         # ==== MULTI-AGENT AI COMMITTEE & FUND MANAGER GATEKEEPER (PROAKTIF) ====
         effective_buy_amount = coin_buy_amount
         committee = None
@@ -854,7 +906,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                                 logging.info(
                                     f"[{user_id}] [{symbol_indodax}] [AI-PROACTIVE SELL] Conf {committee['confidence']}%: {committee['fund_manager_headline']}"
                                 )
-                        elif signal == "SELL" and committee["fund_manager_decision"] == "VETO" and committee["final_signal"] == "HOLD":
+                        elif signal == "SELL" and committee["fund_manager_decision"] in ("VETO", "HOLD") and committee["final_signal"] == "HOLD":
                             logging.info(
                                 f"[{user_id}] [{symbol_indodax}] AI FUND MANAGER tahan SELL diskresioner: {committee['fund_manager_headline']}"
                             )
@@ -1171,6 +1223,10 @@ def process_coin_for_user(user_id, symbol_indodax):
             
         if not getattr(state, 'mixa_insight', None):
             state.mixa_insight = "Menunggu inisialisasi AI..."
+
+        # Final guard: jangan simpan sinyal SELL ke DB bila koin tidak lagi dipegang
+        if signal == "SELL" and not DRY_RUN and balances_ok and estimated_total_value_idr < 10000.0 and float(state.entry_price or 0.0) <= 0.0:
+            signal = "HOLD"
 
         df_history = df.tail(50).copy()
         df_history = df_history.assign(timestamp=df_history['timestamp'].astype(str))

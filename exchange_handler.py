@@ -78,6 +78,8 @@ def get_indodax_pair_meta(symbol: str, cache_ttl_sec: float = 3600.0) -> dict:
                 "price_precision": p_prec,
                 "price_round": p_round,
                 "trade_min_base_currency": min_base,
+                "is_maintenance": bool(int(row.get("is_maintenance") or 0) == 1),
+                "is_suspended": bool(int(row.get("is_market_suspended") or 0) == 1),
             }
         if meta_map:
             with _PAIRS_META_LOCK:
@@ -89,6 +91,17 @@ def get_indodax_pair_meta(symbol: str, cache_ttl_sec: float = 3600.0) -> dict:
 
     with _PAIRS_META_LOCK:
         return dict((_PAIRS_META_CACHE.get("meta") or {}).get(sym_key) or {})
+
+
+def is_pair_in_maintenance(symbol: str, cache_ttl_sec: float = 120.0) -> dict:
+    """Mengecek status maintenance / suspend resmi pair Indodax (menggunakan cache /api/pairs)."""
+    meta = get_indodax_pair_meta(symbol, cache_ttl_sec=cache_ttl_sec)
+    if not meta:
+        return {"is_maintenance": False, "is_suspended": False}
+    return {
+        "is_maintenance": bool(meta.get("is_maintenance", False)),
+        "is_suspended": bool(meta.get("is_suspended", False)),
+    }
 
 
 def format_indodax_price(symbol: str, price: float, side: str = "buy", urgent: bool = False) -> tuple:
@@ -785,12 +798,21 @@ def reconcile_position_entry_price(
     symbol = str(getattr(state, "symbol", "") or "")
 
     if allow_clear_zero_balance and cur_p > 0.0 and est_val < 1000.0 and cur_ep > 0.0 and not has_open_orders:
+        prev_inv = cur_inv
         state.entry_price = 0.0
         state.highest_price_since_buy = 0.0
         state.last_buy_time = 0.0
         state.total_idr_invested = 0.0
         state.dca_completed_orders = 0
-        return {"changed": True, "healed": True, "old_entry_price": cur_ep, "new_entry_price": 0.0, "reason": "cleared_empty_position"}
+        state.signal = "HOLD"
+        return {
+            "changed": True,
+            "healed": True,
+            "old_entry_price": cur_ep,
+            "new_entry_price": 0.0,
+            "prev_total_idr_invested": prev_inv,
+            "reason": "cleared_empty_position",
+        }
 
     if bal <= 0.0 or cur_p <= 0.0 or est_val < 10000.0:
         return {"changed": False, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "no_holding"}
@@ -897,6 +919,147 @@ def reconcile_position_entry_price(
         state.total_idr_invested = round(bal * cur_ep, 2)
         return {"changed": True, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "aligned_total_invested_fallback"}
     return {"changed": False, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "trade_history_unavailable"}
+
+
+def sync_external_manual_sell_history(
+    db_session,
+    user_id: str,
+    state,
+    current_price_idr: float,
+    total_coin_bal: float,
+    has_open_orders: bool = False,
+    old_entry_price: float = 0.0,
+    prev_invested_idr: float = 0.0,
+    indodax_executor=None,
+) -> dict:
+    """
+    Mencatat penjualan manual eksternal di Indodax secara idempoten ke TradeHistory
+    saat saldo koin sudah habis (< Rp 1.000) dan tidak ada open order, lalu mereset signal ke HOLD.
+    """
+    from database import Notification, TradeHistory
+
+    cur_p = max(0.0, float(current_price_idr or 0.0))
+    bal = max(0.0, float(total_coin_bal or 0.0))
+    if cur_p <= 0.0 or (bal * cur_p) >= 1000.0 or has_open_orders:
+        return {"recorded": False, "signal_cleared": False}
+
+    symbol = str(getattr(state, "symbol", "") or "")
+    all_trades = (
+        db_session.query(TradeHistory)
+        .filter_by(user_id=user_id, symbol=symbol)
+        .order_by(TradeHistory.timestamp.asc(), TradeHistory.id.asc())
+        .all()
+    )
+
+    last_action = str(all_trades[-1].action or "").strip().upper() if all_trades else ""
+    signal_cleared = False
+    if float(getattr(state, "entry_price", 0.0) or 0.0) <= 0.0 and str(getattr(state, "signal", "") or "").upper() == "SELL":
+        state.signal = "HOLD"
+        signal_cleared = True
+
+    if last_action.startswith("SELL"):
+        return {"recorded": False, "signal_cleared": signal_cleared}
+
+    should_record = float(old_entry_price or 0.0) > 0.0 or last_action.startswith("BUY")
+    if not should_record:
+        return {"recorded": False, "signal_cleared": signal_cleared}
+
+    eff_entry = float(old_entry_price or 0.0)
+    if eff_entry <= 0.0 and all_trades:
+        db_entry = compute_weighted_entry_from_db_trades(all_trades, current_price=cur_p)
+        eff_entry = float(db_entry.get("entry_price") or 0.0)
+
+    exit_price = cur_p
+    est_idr = 0.0
+
+    # Coba ambil eksekusi SELL riil terakhir dari Indodax v2 jika tersedia
+    can_call_exchange = (
+        indodax_executor is not None
+        and not (getattr(indodax_executor, "dry_run", True) and not getattr(indodax_executor, "api_key", ""))
+        and hasattr(indodax_executor, "get_trade_history")
+    )
+    if can_call_exchange:
+        try:
+            hist = indodax_executor.get_trade_history(symbol, count=50, force_refresh=False, cache_ttl_sec=60.0)
+            if hist.get("ok"):
+                base_l = symbol.split("/")[0].lower() if "/" in symbol else symbol.lower()
+                sells = []
+                for tr in hist.get("trades") or []:
+                    if not isinstance(tr, dict):
+                        continue
+                    side = str(tr.get("side") or tr.get("type") or "").strip().lower()
+                    if side == "sell" or tr.get("isBuyer") is False:
+                        sp = float(tr.get("price") or 0.0)
+                        sq = float(tr.get("qty") or tr.get(base_l) or tr.get("amount") or 0.0)
+                        raw_ts = float(tr.get("time") or tr.get("trade_time") or tr.get("timestamp") or 0.0)
+                        ts_val = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts
+                        if sp > 0.0:
+                            sells.append((ts_val, sp, sq))
+                if sells:
+                    sells.sort(key=lambda x: x[0], reverse=True)
+                    _, sp_last, sq_last = sells[0]
+                    exit_price = sp_last
+                    if sq_last > 0.0:
+                        est_idr = sq_last * sp_last
+        except Exception:
+            pass
+
+    if est_idr <= 0.0:
+        if prev_invested_idr > 0.0 and eff_entry > 0.0:
+            est_idr = prev_invested_idr * (exit_price / eff_entry)
+        elif all_trades and eff_entry > 0.0:
+            open_buys_sum = 0.0
+            for tr in all_trades:
+                act = str(tr.action or "").strip().upper()
+                if act.startswith("SELL"):
+                    open_buys_sum = 0.0
+                elif act.startswith("BUY"):
+                    open_buys_sum += _parse_rupiah_nominal(tr.nominal)
+            if open_buys_sum > 0.0:
+                est_idr = open_buys_sum * (exit_price / eff_entry)
+
+    net_pnl_pct = (
+        float(
+            compute_net_realized_pnl_pct(eff_entry, exit_price, INDODAX_TAKER_FEE_PCT, INDODAX_TAKER_FEE_PCT).get("net_pnl_pct", 0.0)
+        )
+        if (eff_entry > 0.0 and exit_price > 0.0)
+        else None
+    )
+    nominal_str = f"Manual Indodax (~Rp {est_idr:,.0f})" if est_idr > 0.0 else "Manual Indodax"
+    db_session.add(
+        TradeHistory(
+            user_id=user_id,
+            symbol=symbol,
+            action="SELL",
+            price=round(exit_price, 6),
+            nominal=nominal_str,
+            pnl_pct=net_pnl_pct,
+        )
+    )
+    pnl_note = f" ({net_pnl_pct:+.2f}% net)" if net_pnl_pct is not None else ""
+    db_session.add(
+        Notification(
+            user_id=user_id,
+            message=f"[{symbol}] Penjualan manual Indodax terdeteksi & disinkronkan ke History: {nominal_str}{pnl_note}.",
+            type="info",
+        )
+    )
+
+    state.entry_price = 0.0
+    state.highest_price_since_buy = 0.0
+    state.last_buy_time = 0.0
+    state.total_idr_invested = 0.0
+    state.dca_completed_orders = 0
+    state.signal = "HOLD"
+
+    return {
+        "recorded": True,
+        "signal_cleared": True,
+        "symbol": symbol,
+        "exit_price": round(exit_price, 6),
+        "est_idr": round(est_idr, 0),
+        "pnl_pct": net_pnl_pct,
+    }
 
 
 def get_all_tickers_idr(cache_ttl_sec: float = 30.0) -> dict:

@@ -26,11 +26,17 @@ from agent_brain import (
 )
 from screener import fetch_trending_tickers
 from exchange_handler import (
+    INDODAX_TAKER_FEE_PCT,
     IndodaxHandler,
+    _parse_rupiah_nominal,
     build_persisted_balances_payload,
+    compute_net_realized_pnl_pct,
+    compute_weighted_entry_from_db_trades,
     get_all_tickers_idr,
     get_btc_regime_status,
+    is_pair_in_maintenance,
     reconcile_position_entry_price,
+    sync_external_manual_sell_history,
 )
 from news_scraper import NewsScraper
 from onchain_radar import (
@@ -277,6 +283,21 @@ def _reconcile_user_states_entry_prices(
     executor_checked = False
     any_changed = False
     healed_list = []
+    is_live_balance = (live_bal.get("source") == "indodax_live")
+
+    def _get_executor():
+        nonlocal executor, executor_checked
+        if not executor_checked:
+            executor_checked = True
+            api_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
+            sec_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
+            if api_conf and sec_conf and (api_conf.value or "").strip() and (sec_conf.value or "").strip():
+                executor = IndodaxHandler(
+                    api_key=api_conf.value.strip(),
+                    secret_key=sec_conf.value.strip(),
+                    dry_run=False,
+                )
+        return executor
 
     for st in states:
         if not st.symbol or "/" not in st.symbol:
@@ -284,7 +305,47 @@ def _reconcile_user_states_entry_prices(
         base_coin = st.symbol.split("/")[0].upper()
         bal = _extract_total_coin_balance(balances_payload, base_coin)
         cur_p = float(st.current_price or price_map.get(base_coin, 0.0) or 0.0)
-        if bal <= 0.0 or cur_p <= 0.0 or (bal * cur_p) < 10000.0:
+        est_val = bal * cur_p
+
+        if is_live_balance and cur_p > 0.0 and est_val < 1000.0:
+            cur_ep_zero = float(st.entry_price or 0.0)
+            cur_sig_zero = str(st.signal or "").upper()
+            if force_trade_sync or cur_ep_zero > 0.0 or cur_sig_zero == "SELL":
+                exec_inst = _get_executor()
+                has_open = exec_inst.has_open_orders(st.symbol) if (exec_inst is not None and cur_ep_zero > 0.0) else False
+                if not has_open:
+                    rec_zero = reconcile_position_entry_price(
+                        st,
+                        bal,
+                        cur_p,
+                        indodax_executor=exec_inst,
+                        force_trade_sync=False,
+                        has_open_orders=False,
+                        allow_clear_zero_balance=True,
+                    )
+                    man_res = sync_external_manual_sell_history(
+                        db,
+                        user_id,
+                        st,
+                        cur_p,
+                        bal,
+                        has_open_orders=False,
+                        old_entry_price=float(rec_zero.get("old_entry_price") or 0.0) if rec_zero.get("reason") == "cleared_empty_position" else 0.0,
+                        prev_invested_idr=float(rec_zero.get("prev_total_idr_invested") or 0.0) if rec_zero.get("reason") == "cleared_empty_position" else 0.0,
+                        indodax_executor=exec_inst,
+                    )
+                    if rec_zero.get("changed") or man_res.get("recorded") or man_res.get("signal_cleared"):
+                        any_changed = True
+                        if rec_zero.get("healed") or man_res.get("recorded"):
+                            healed_list.append({
+                                "symbol": st.symbol,
+                                "old_entry_price": rec_zero.get("old_entry_price", 0.0),
+                                "new_entry_price": 0.0,
+                                "reason": "manual_sell_synced" if man_res.get("recorded") else rec_zero.get("reason", ""),
+                            })
+            continue
+
+        if bal <= 0.0 or cur_p <= 0.0 or est_val < 10000.0:
             continue
 
         cur_ep = float(st.entry_price or 0.0)
@@ -295,16 +356,7 @@ def _reconcile_user_states_entry_prices(
         inv_mismatch = cur_ep > 0.0 and cur_inv > 0.0 and (abs(cur_inv - expected_inv) / max(1.0, expected_inv) > 0.05)
 
         if force_trade_sync or missing_ep or anomalous_ep or inv_mismatch:
-            if not executor_checked:
-                executor_checked = True
-                api_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
-                sec_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
-                if api_conf and sec_conf and (api_conf.value or "").strip() and (sec_conf.value or "").strip():
-                    executor = IndodaxHandler(
-                        api_key=api_conf.value.strip(),
-                        secret_key=sec_conf.value.strip(),
-                        dry_run=False,
-                    )
+            exec_inst = _get_executor()
 
             local_trades = (
                 db.query(TradeHistory)
@@ -316,7 +368,7 @@ def _reconcile_user_states_entry_prices(
                 st,
                 bal,
                 cur_p,
-                indodax_executor=executor,
+                indodax_executor=exec_inst,
                 force_trade_sync=force_trade_sync,
                 has_open_orders=False,
                 allow_clear_zero_balance=False,
@@ -519,6 +571,7 @@ def get_bot_status(user_id: str = Depends(verify_token)):
         cycle_rows = db.query(AgentCycleState).filter_by(user_id=user_id).all()
         cycle_map = {r.agent_id: r for r in cycle_rows}
         result = []
+        maint_changed = False
         for state in states:
             cooldown_remaining_minutes = 0
             last_sell = db.query(TradeHistory).filter(TradeHistory.user_id == user_id, TradeHistory.symbol == state.symbol, TradeHistory.action == "SELL").order_by(TradeHistory.timestamp.desc()).first()
@@ -526,6 +579,14 @@ def get_bot_status(user_id: str = Depends(verify_token)):
                 elapsed = (get_wib_time() - last_sell.timestamp).total_seconds()
                 if elapsed < cooldown_hours * 3600:
                     cooldown_remaining_minutes = int((cooldown_hours * 3600 - elapsed) / 60)
+
+            maint = is_pair_in_maintenance(state.symbol)
+            is_maint = bool(maint.get("is_maintenance") or maint.get("is_suspended"))
+            display_signal = state.signal
+            if is_maint and str(state.signal or "").upper() == "SELL":
+                state.signal = "HOLD"
+                display_signal = "HOLD"
+                maint_changed = True
 
             cyc = cycle_map.get(coin_specialist_id(state.symbol))
             cyc_det = {}
@@ -541,7 +602,8 @@ def get_bot_status(user_id: str = Depends(verify_token)):
             result.append({
                 "symbol": state.symbol,
                 "current_price": state.current_price,
-                "signal": state.signal,
+                "signal": display_signal,
+                "is_maintenance": is_maint,
                 "mode": state.mode,
                 "balances": row_balances,
                 "idr_free": live_bal["idr_free"],
@@ -588,7 +650,170 @@ def get_bot_status(user_id: str = Depends(verify_token)):
                 "ai_position_size_mult": float(cyc.position_size_mult or 1.0) if cyc else 1.0,
                 "last_update": state.last_update.isoformat() if state.last_update else None
             })
+        if maint_changed:
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
         return result
+    finally:
+        db.close()
+
+class ManualTradeRequest(BaseModel):
+    symbol: str
+    action: str = "SELL"
+    nominal_idr: float
+    price: Optional[float] = None
+    note: Optional[str] = ""
+
+
+@app.post("/api/history/manual")
+def record_manual_trade_history(req: ManualTradeRequest, user_id: str = Depends(verify_token)):
+    """Mencatat atau menyesuaikan transaksi manual Indodax ke TradeHistory & menyelaraskan BotState."""
+    from database import get_wib_time
+
+    norm_sym = _normalize_office_symbol(req.symbol)
+    if norm_sym == "PORTFOLIO":
+        raise HTTPException(status_code=400, detail="Simbol koin tidak valid.")
+    action = (req.action or "SELL").strip().upper()
+    if action not in ("BUY", "SELL"):
+        raise HTTPException(status_code=400, detail="action harus 'BUY' atau 'SELL'.")
+    nominal_idr = float(req.nominal_idr or 0.0)
+    if nominal_idr <= 0.0:
+        raise HTTPException(status_code=400, detail="Nominal IDR harus lebih dari 0.")
+
+    db = Session()
+    try:
+        state = db.query(BotState).filter_by(user_id=user_id, symbol=norm_sym).first()
+        base_coin = norm_sym.split("/")[0].upper()
+        eff_price = float(req.price or 0.0)
+        if eff_price <= 0.0 and state and float(state.current_price or 0.0) > 0.0:
+            eff_price = float(state.current_price)
+        if eff_price <= 0.0:
+            eff_price = float((get_all_tickers_idr() or {}).get(base_coin, 0.0) or 0.0)
+        if eff_price <= 0.0:
+            raise HTTPException(status_code=400, detail="Harga eksekusi tidak tersedia; isi harga eksekusi secara manual.")
+
+        all_trades = (
+            db.query(TradeHistory)
+            .filter_by(user_id=user_id, symbol=norm_sym)
+            .order_by(TradeHistory.timestamp.asc(), TradeHistory.id.asc())
+            .all()
+        )
+        now_wib = get_wib_time()
+        nominal_label = f"Manual Indodax (Rp {nominal_idr:,.0f})"
+
+        if action == "SELL":
+            last_row = all_trades[-1] if all_trades else None
+            update_existing = bool(
+                last_row
+                and str(last_row.action or "").upper() == "SELL"
+                and str(last_row.nominal or "").startswith("Manual Indodax")
+                and (last_row.timestamp is None or (now_wib - last_row.timestamp).total_seconds() <= 86400)
+            )
+            trades_for_basis = all_trades[:-1] if update_existing else all_trades
+
+            prev_inv = float(state.total_idr_invested or 0.0) if state else 0.0
+            if prev_inv <= 0.0:
+                running_buy_sum = 0.0
+                for tr in trades_for_basis:
+                    act_u = str(tr.action or "").strip().upper()
+                    if act_u.startswith("SELL"):
+                        running_buy_sum = 0.0
+                    elif act_u.startswith("BUY"):
+                        running_buy_sum += _parse_rupiah_nominal(tr.nominal)
+                prev_inv = running_buy_sum
+
+            eff_entry = float(state.entry_price or 0.0) if state else 0.0
+            if eff_entry <= 0.0 and trades_for_basis:
+                eff_entry = float(
+                    compute_weighted_entry_from_db_trades(trades_for_basis, current_price=eff_price).get("entry_price") or 0.0
+                )
+
+            if prev_inv > 0.0:
+                net_pnl_pct = round(((nominal_idr - prev_inv) / prev_inv) * 100.0, 2)
+            elif eff_entry > 0.0 and eff_price > 0.0:
+                net_pnl_pct = float(
+                    compute_net_realized_pnl_pct(
+                        eff_entry, eff_price, INDODAX_TAKER_FEE_PCT, INDODAX_TAKER_FEE_PCT
+                    ).get("net_pnl_pct", 0.0)
+                )
+            else:
+                net_pnl_pct = None
+
+            if update_existing:
+                last_row.price = round(eff_price, 6)
+                last_row.nominal = nominal_label
+                last_row.pnl_pct = net_pnl_pct
+                trade_row = last_row
+                mode_msg = "diperbarui"
+            else:
+                trade_row = TradeHistory(
+                    user_id=user_id,
+                    symbol=norm_sym,
+                    action="SELL",
+                    price=round(eff_price, 6),
+                    nominal=nominal_label,
+                    pnl_pct=net_pnl_pct,
+                )
+                db.add(trade_row)
+                mode_msg = "dicatat"
+
+            if state:
+                state.entry_price = 0.0
+                state.highest_price_since_buy = 0.0
+                state.last_buy_time = 0.0
+                state.total_idr_invested = 0.0
+                state.dca_completed_orders = 0
+                state.signal = "HOLD"
+
+            pnl_str = f" ({net_pnl_pct:+.2f}% net)" if net_pnl_pct is not None else ""
+            msg = f"[{norm_sym}] Penjualan manual Indodax {mode_msg}: {nominal_label}{pnl_str}."
+            db.add(Notification(user_id=user_id, message=msg, type="success"))
+            if net_pnl_pct is not None and not update_existing:
+                db.add(AgentMemory(
+                    user_id=user_id,
+                    symbol=norm_sym,
+                    agent_role="Fund Manager",
+                    memory_type="trade_reflection",
+                    outcome="WIN" if net_pnl_pct >= 0 else "LOSS",
+                    pnl_pct=net_pnl_pct,
+                    strategy=state.strategy if state else "Manual",
+                    lesson=f"Penjualan manual {norm_sym} ({nominal_label}) selesai dengan hasil {net_pnl_pct:+.2f}% net.",
+                ))
+        else:
+            trade_row = TradeHistory(
+                user_id=user_id,
+                symbol=norm_sym,
+                action="BUY",
+                price=round(eff_price, 6),
+                nominal=nominal_label,
+                pnl_pct=None,
+            )
+            db.add(trade_row)
+            if state:
+                state.entry_price = round(eff_price, 6)
+                state.total_idr_invested = round(nominal_idr, 2)
+                state.highest_price_since_buy = max(float(state.highest_price_since_buy or 0.0), eff_price)
+                state.signal = "HOLD"
+            msg = f"[{norm_sym}] Pembelian manual Indodax dicatat: {nominal_label} @ Rp {eff_price:,.0f}."
+            db.add(Notification(user_id=user_id, message=msg, type="info"))
+
+        db.commit()
+        db.refresh(trade_row)
+        return {
+            "status": "ok",
+            "message": msg,
+            "trade": {
+                "id": trade_row.id,
+                "symbol": trade_row.symbol,
+                "action": trade_row.action,
+                "price": trade_row.price,
+                "nominal": trade_row.nominal,
+                "pnl_pct": trade_row.pnl_pct,
+                "timestamp": trade_row.timestamp.isoformat() if trade_row.timestamp else None,
+            },
+        }
     finally:
         db.close()
 
