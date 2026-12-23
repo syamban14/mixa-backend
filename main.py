@@ -553,6 +553,19 @@ def process_coin_for_user(user_id, symbol_indodax):
                     last_signals[mem_key] = "HOLD"
                 db_session.commit()
 
+        # Reset stale last_signals == "SELL" jika masih memegang posisi valid & tidak ada pending sell order
+        if (
+            balances_ok
+            and estimated_total_value_idr >= 10000
+            and float(state.entry_price or 0.0) > 0.0
+            and mem_key not in pending_sell_order_times
+            and last_signals.get(mem_key) == "SELL"
+        ):
+            logging.info(
+                f"[{user_id}] [{symbol_indodax}] Reset stale last_signals SELL -> HOLD (posisi aktif masih dipegang: Rp {estimated_total_value_idr:,.0f})."
+            )
+            last_signals[mem_key] = "HOLD"
+
         # ==== RISK MANAGEMENT (TP/SL) ====
         entry_price = state.entry_price or 0.0
         is_hard_risk_exit = False
@@ -766,7 +779,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                 candle_move_pct >= 1.2
                 or rsi_val <= 38.0
                 or rsi_val >= 68.0
-                or (entry_price > 0 and (cur_unrealized_pnl >= 1.8 or cur_unrealized_pnl <= -2.0))
+                or (entry_price > 0 and (cur_unrealized_pnl >= 1.5 or cur_unrealized_pnl <= -2.0))
             )
             should_consult_committee = (
                 signal == "BUY"
@@ -775,6 +788,16 @@ def process_coin_for_user(user_id, symbol_indodax):
                 or event_triggered
             )
             if should_consult_committee:
+                if (
+                    whale_ratio == 0.0
+                    and float(state.entry_price or 0.0) > 0.0
+                    and getattr(state, 'use_whale_radar', 0) == 1
+                ):
+                    try:
+                        imbalance = indodax_executor.get_orderbook_imbalance(symbol_indodax, depth_pct=2.0)
+                        whale_ratio = float(imbalance.get('ratio', 0.0) or 0.0)
+                    except Exception:
+                        pass
                 committee = evaluate_coin_committee_ai(
                     mixa,
                     db_session,
@@ -1051,7 +1074,11 @@ def process_coin_for_user(user_id, symbol_indodax):
                     )
                     last_buy_skip_log_times[mem_key] = time.time()
                 
-        elif signal == "SELL" and last_signals[mem_key] != "SELL" and not skip_sell_execution:
+        elif signal == "SELL" and not skip_sell_execution and (
+            last_signals[mem_key] != "SELL"
+            or is_hard_risk_exit
+            or (balances_ok and estimated_total_value_idr >= 10000 and float(state.entry_price or 0.0) > 0.0)
+        ):
             if estimated_total_value_idr >= 10000 or DRY_RUN:
                 indodax_executor.cancel_all_open_orders(symbol_indodax)
                 time.sleep(1)

@@ -532,6 +532,10 @@ def evaluate_coin_committee_ai(
     entry_price = float(getattr(state, "entry_price", 0.0) or 0.0)
     has_pos = entry_price > 0.0
     unrealized_pnl = ((current_price - entry_price) / entry_price * 100.0) if (has_pos and current_price > 0) else 0.0
+    highest_price = max(float(getattr(state, "highest_price_since_buy", 0.0) or 0.0), current_price, entry_price) if has_pos else 0.0
+    peak_pnl_pct = ((highest_price - entry_price) / entry_price * 100.0) if (has_pos and entry_price > 0) else 0.0
+    pullback_from_peak_pct = ((highest_price - current_price) / highest_price * 100.0) if (has_pos and highest_price > 0) else 0.0
+    est_net_pnl_pct = (unrealized_pnl - 0.55) if has_pos else 0.0
 
     learning_ctx = build_db_learning_context(db_session, user_id, symbol)
     min_conf = int(autonomy_cfg.get("ai_min_confidence", 60))
@@ -617,7 +621,7 @@ KONDISI PASAR {symbol}:
 - Status Macro 4H (SMA50 4H): {"BEARISH (harga di bawah SMA50 4H)" if macro_4h_bearish else "BULLISH / NETRAL"}
 - Strategi Aktif: {state.strategy} (TP {state.take_profit_pct}% / SL {state.stop_loss_pct}%)
 - Sinyal Kandidat Teknikal: {candidate_signal}
-- Status Posisi: {"MEMEGANG ASET (Entry Rp " + f"{entry_price:,.0f}" + f", PnL {unrealized_pnl:+.2f}%)" if has_pos else "TIDAK MEMEGANG ASET (Siap Entry jika konfluensi kuat)"}
+- Status Posisi: {f"MEMEGANG ASET (Entry Rp {entry_price:,.0f}, PnL Kotor {unrealized_pnl:+.2f}%, Est. Net PnL {est_net_pnl_pct:+.2f}% setelah fee ~0.55%, Peak PnL {peak_pnl_pct:+.2f}%, Pullback dari Puncak {pullback_from_peak_pct:.2f}%)" if has_pos else "TIDAK MEMEGANG ASET (Siap Entry jika konfluensi kuat)"}
 - Rasio Orderbook Jual/Beli (Whale Radar): {whale_ratio:.2f}x (>=3.0 berarti tembok jual berat)
 - Sentimen News Scout AI: {news_info.get('sentiment')} (skor {news_info.get('score')}) - {news_info.get('headline')}{btc_regime_line}
 
@@ -635,7 +639,10 @@ ATURAN KETAT & PROAKTIF:
    (a) Momentum Breakout: `EMA9 > EMA21`, volume/momentum sehat atau `BTC PUMP/NORMAL` — jarak tipis ke High 20-candle (`dist_high20_pct` kecil) adalah konfirmasi breakout valid, BUKAN alasan menolak BUY!
    (b) Trend Pullback / Support Rebound: pantulan dekat support 20-candle atau RSI `32-58` saat tekanan jual mereda.
    (c) Contrarian Extreme Fear Bounce: jika Fear & Greed `<= 20` (`CONTRARIAN_OPPORTUNITY`) tetapi harga koin/BTC memantul atau menguat, JANGAN mem-VETO otomatis — setujui `BUY` dengan `position_size_mult` terukur (`0.65-0.85`).
-4. PROAKTIF PROFIT-LOCK SELL: Jika SUDAH MEMEGANG ASET dan momentum berbalik melemah / tembok jual tebal / berita FUD berat sebelum SL tersentuh, tim BOLEH menyetujui `"final_signal": "SELL"` dengan `confidence >= {min_conf}`.
+4. PROAKTIF PROFIT-LOCK SELL:
+   (a) Profit-Lock saat Untung Bersih (PnL >= +1.8% / Est. Net PnL >= +1.2%): Jika SUDAH MEMEGANG ASET dengan PnL >= +1.8% DAN momentum mulai melemah (mis. pullback dari puncak >= 1.2% atau jarak ke High 20-candle dist_high20_pct >= 1.5%, perubahan 1J negatif chg_1h_pct < 0, EMA9 < EMA21, RSI turun dari area overbought >= 65, BTC BEARISH/DUMP, atau tembok jual whale_ratio >= 2.5x), tim WAJIB PROAKTIF mengunci profit dengan "fund_manager_decision": "APPROVE", "final_signal": "SELL", confidence >= {min_conf} tanpa harus menunggu Fixed TP 4-5% tersentuh.
+   (b) Anti-Jual Tipis (Fee Guard): Jika 0% < PnL < +1.2% dan tidak ada ancaman BTC DUMP / FUD berat / whale_ratio >= 3.0x, pilih "HOLD" agar profit tidak tergerus fee Indodax.
+   (c) Early Risk Exit: Jika sedang rugi/impas dan muncul bahaya nyata (BTC DUMP, whale_ratio >= 3.0x, berita hack/FUD berat), tim boleh menyetujui "SELL" sebelum SL tersentuh.
 5. DISIPLIN VETO BEROBJEK JELAS: Hanya lakukan VETO (`"fund_manager_decision": "VETO"`, `"final_signal": "HOLD"`) jika terdapat bahaya nyata spesifik — mis. `BTC DUMP`, tembok jual `whale_ratio >= 3.0x`, berita hack/FUD spesifik koin, candle merah jatuh bebas tanpa pantulan, atau loss beruntun kronis pada koin ini di histori DB. Jangan me-VETO semata-mata karena indeks sentimen umum `Extreme Fear` saat harga sedang reli!
 6. Atur "position_size_mult" antara 0.5 (ketat/berisiko) hingga 1.25 (sangat yakin & histori kuat).
 7. Tentukan "target_buy_price" (harga limit order BUY optimal dalam Rupiah, rentang aman -3% s/d +0.3% dari harga saat ini) beserta "target_buy_reason".
@@ -701,6 +708,10 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             final_sig = "HOLD"
             fm_dec = "VETO"
             lesson_suffix = f" (Confidence {conf}% < minimum {min_conf}%)"
+        elif final_sig == "SELL" and candidate_signal == "HOLD" and conf < min_conf:
+            final_sig = "HOLD"
+            fm_dec = "HOLD"
+            lesson_suffix = f" (Proactive SELL confidence {conf}% < minimum {min_conf}%)"
         else:
             lesson_suffix = ""
 
