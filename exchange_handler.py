@@ -19,6 +19,7 @@ _KEY_LOCKS = {}
 _LAST_NONCES = {}
 _BALANCE_CACHE = {}
 _OPEN_ORDERS_CACHE = {}
+_TRADE_HISTORY_CACHE = {}
 _TICKERS_CACHE = {"ts": 0.0, "prices": {}}
 _TICKERS_LOCK = threading.Lock()
 
@@ -167,10 +168,22 @@ def extract_indodax_fill_metadata(
         receive_base = float(ret.get(f"receive_{base_l}") or 0.0)
         spend_rp = float(ret.get("spend_rp") or 0.0)
         remain_rp = float(ret.get("remain_rp") or 0.0) if "remain_rp" in ret else 0.0
-        actual_fill_price = (spend_rp / receive_base) if (receive_base > 0 and spend_rp > 0) else float(fallback_price or 0.0)
+        fallback_p = float(fallback_price or 0.0)
+        if receive_base > 0 and spend_rp > 0:
+            raw_fill = spend_rp / receive_base
+            if fallback_p > 0 and (raw_fill > fallback_p * 1.5 or raw_fill < fallback_p * 0.5):
+                actual_fill_price = fallback_p
+            else:
+                actual_fill_price = raw_fill
+        else:
+            actual_fill_price = fallback_p
         is_fully_filled = (remain_rp <= 1000.0) if ("remain_rp" in ret) else True
+        filled_idr = spend_rp if "spend_rp" in ret else (float(amount_idr or 0.0) if is_fully_filled else 0.0)
         return {
             "actual_fill_price": round(actual_fill_price, 6),
+            "receive_base": round(receive_base, 8),
+            "spend_rp": round(spend_rp, 2),
+            "filled_idr": round(filled_idr, 2),
             "fee_idr": fee_idr,
             "estimated_fee_pct": fee_pct,
             "is_fully_filled": is_fully_filled,
@@ -363,6 +376,295 @@ def invalidate_balance_cache(api_key: str):
     with _KEY_LOCKS_GUARD:
         _BALANCE_CACHE.pop(key, None)
         _OPEN_ORDERS_CACHE.pop(key, None)
+        for cache_key in [k for k in _TRADE_HISTORY_CACHE if k[0] == key]:
+            _TRADE_HISTORY_CACHE.pop(cache_key, None)
+
+
+def compute_weighted_average_entry(
+    prev_qty: float,
+    prev_entry_price: float,
+    added_qty: float,
+    fill_price: float,
+    added_cost_idr: float = 0.0,
+) -> tuple:
+    """
+    Hitung harga beli rata-rata tertimbang (WAC) secara matematis aman hanya dari kuantitas yang BENAR-BENAR terisi.
+    Menjamin harga rata-rata baru selalu berada di antara [min(prev, fill), max(prev, fill)] dan tidak pernah
+    menggelembung akibat order DCA/Maker yang belum terisi atau saldo koin tidak bertambah.
+    Returns: (new_avg_price, new_total_qty, new_total_cost_idr)
+    """
+    p_qty = max(0.0, float(prev_qty or 0.0))
+    p_ep = max(0.0, float(prev_entry_price or 0.0))
+    a_qty = max(0.0, float(added_qty or 0.0))
+    f_price = max(0.0, float(fill_price or 0.0))
+    a_cost_raw = max(0.0, float(added_cost_idr or 0.0))
+
+    if a_qty <= 0.0:
+        return (round(p_ep, 6), round(p_qty, 8), round(p_qty * p_ep, 2))
+
+    if a_cost_raw > 0.0:
+        implied_fill = a_cost_raw / a_qty
+        if f_price > 0.0 and (implied_fill > f_price * 1.5 or implied_fill < f_price * 0.5):
+            eff_add_price = f_price
+            eff_add_cost = a_qty * f_price
+        else:
+            eff_add_price = implied_fill
+            eff_add_cost = a_cost_raw
+    else:
+        eff_add_price = f_price
+        eff_add_cost = a_qty * f_price
+
+    if eff_add_price <= 0.0:
+        return (round(p_ep, 6), round(p_qty, 8), round(p_qty * p_ep, 2))
+
+    if p_qty <= 0.0 or p_ep <= 0.0:
+        return (round(eff_add_price, 6), round(a_qty, 8), round(eff_add_cost, 2))
+
+    new_qty = p_qty + a_qty
+    new_cost = (p_qty * p_ep) + eff_add_cost
+    new_avg = new_cost / new_qty
+    return (round(new_avg, 6), round(new_qty, 8), round(new_cost, 2))
+
+
+def compute_weighted_entry_from_trades(
+    trades: list,
+    current_coin_balance: float,
+    base_coin: str,
+    current_price: float = 0.0,
+    dust_idr_threshold: float = 1000.0,
+) -> dict:
+    """
+    Rekonstruksi harga beli rata-rata (Weighted Average Cost) posisi terbuka dari Indodax tradeHistory.
+    - Hanya menghitung transaksi yang benar-benar tereksekusi (order batal/belum terisi tidak masuk).
+    - Menggunakan Moving Weighted Average kronologis sehingga partial sell, multiple buys (DCA),
+      dan round-trip historis sebelumnya (termasuk residual fee/dust < Rp 10.000 saat jual >=99%)
+      tidak pernah mencemari atau menggelembungkan entry_price posisi aktif.
+    """
+    base_l = (base_coin or "").strip().lower()
+    base_u = base_l.upper()
+    cur_bal = max(0.0, float(current_coin_balance or 0.0))
+    cur_p = max(0.0, float(current_price or 0.0))
+
+    parsed = []
+    for idx, t in enumerate(trades or []):
+        if not isinstance(t, dict):
+            continue
+        side = str(t.get("type") or t.get("side") or "").strip().lower()
+        if side not in ("buy", "sell"):
+            continue
+        raw_qty = t.get(base_l)
+        if raw_qty is None:
+            raw_qty = t.get(base_u)
+        if raw_qty is None:
+            raw_qty = t.get("amount")
+        try:
+            qty = float(raw_qty or 0.0)
+            price = float(t.get("price") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0.0 or price <= 0.0:
+            continue
+
+        raw_ts = t.get("trade_time") or t.get("timestamp") or t.get("date") or 0
+        try:
+            ts_num = float(raw_ts or 0.0)
+        except (TypeError, ValueError):
+            ts_num = 0.0
+        trade_time = (ts_num / 1000.0) if ts_num > 1e11 else ts_num
+
+        raw_tid = t.get("trade_id") or t.get("tid") or t.get("id") or idx
+        try:
+            tid_num = int(str(raw_tid))
+        except (TypeError, ValueError):
+            tid_num = idx
+
+        order_id = str(t.get("order_id") or t.get("order") or f"t_{tid_num}")
+        parsed.append({
+            "side": side,
+            "qty": qty,
+            "price": price,
+            "trade_time": trade_time,
+            "tid": tid_num,
+            "order_id": order_id,
+        })
+
+    # Urutkan kronologis terlama -> terbaru secara deterministik
+    parsed.sort(key=lambda r: (r["trade_time"], r["tid"]))
+
+    open_qty = 0.0
+    open_cost = 0.0
+    avg_price = 0.0
+    last_buy_time = 0.0
+    open_buy_count = 0
+    open_buy_orders = set()
+
+    for tr in parsed:
+        qty = tr["qty"]
+        price = tr["price"]
+        if tr["side"] == "buy":
+            open_cost += qty * price
+            open_qty += qty
+            avg_price = (open_cost / open_qty) if open_qty > 0.0 else 0.0
+            open_buy_count += 1
+            open_buy_orders.add(tr["order_id"])
+            if tr["trade_time"] > last_buy_time:
+                last_buy_time = tr["trade_time"]
+        else:
+            if open_qty <= 0.0:
+                continue
+            prev_qty = open_qty
+            sold = min(open_qty, qty)
+            open_qty = max(0.0, open_qty - sold)
+            ref_p = cur_p if cur_p > 0.0 else price
+            rem_val = open_qty * ref_p
+            sold_ratio = (sold / prev_qty) if prev_qty > 0.0 else 1.0
+            # Reset jika posisi habis, tinggal dust (< Rp 1.000), atau >=99% terjual menyisakan residual fee < Rp 10.000
+            if (
+                open_qty <= 1e-10
+                or (ref_p > 0.0 and rem_val < dust_idr_threshold)
+                or (sold_ratio >= 0.99 and ref_p > 0.0 and rem_val < 10000.0)
+            ):
+                open_qty = 0.0
+                open_cost = 0.0
+                avg_price = 0.0
+                open_buy_count = 0
+                open_buy_orders.clear()
+            else:
+                open_cost = open_qty * avg_price
+
+    if open_qty > 0.0 and avg_price > 0.0:
+        eff_bal = cur_bal if cur_bal > 0.0 else open_qty
+        return {
+            "ok": True,
+            "entry_price": round(avg_price, 6),
+            "matched_qty": round(open_qty, 8),
+            "total_idr_invested": round(eff_bal * avg_price, 2),
+            "last_buy_time": float(last_buy_time),
+            "buy_trades_count": int(open_buy_count),
+            "dca_orders_est": max(0, len(open_buy_orders) - 1),
+            "trades_checked": len(parsed),
+            "source": "indodax_trade_history",
+        }
+
+    return {
+        "ok": True,
+        "entry_price": 0.0,
+        "matched_qty": 0.0,
+        "total_idr_invested": 0.0,
+        "last_buy_time": 0.0,
+        "buy_trades_count": 0,
+        "dca_orders_est": 0,
+        "trades_checked": len(parsed),
+        "source": "indodax_trade_history",
+    }
+
+
+def reconcile_position_entry_price(
+    state,
+    total_coin_bal: float,
+    current_price: float,
+    indodax_executor=None,
+    force_trade_sync: bool = False,
+    has_open_orders: bool = False,
+    allow_clear_zero_balance: bool = False,
+    anomaly_pct: float = 25.0,
+    cache_ttl_sec: float = 60.0,
+) -> dict:
+    """
+    Sinkronisasi & self-healing otomatis untuk entry_price / total_idr_invested pada BotState
+    berdasarkan saldo aktual & Indodax tradeHistory (tanpa mengubah skema DB).
+    """
+    bal = max(0.0, float(total_coin_bal or 0.0))
+    cur_p = max(0.0, float(current_price or 0.0))
+    est_val = bal * cur_p
+    cur_ep = float(getattr(state, "entry_price", 0.0) or 0.0)
+    cur_inv = float(getattr(state, "total_idr_invested", 0.0) or 0.0)
+    symbol = str(getattr(state, "symbol", "") or "")
+
+    if allow_clear_zero_balance and cur_p > 0.0 and est_val < 1000.0 and cur_ep > 0.0 and not has_open_orders:
+        state.entry_price = 0.0
+        state.highest_price_since_buy = 0.0
+        state.last_buy_time = 0.0
+        state.total_idr_invested = 0.0
+        state.dca_completed_orders = 0
+        return {"changed": True, "healed": True, "old_entry_price": cur_ep, "new_entry_price": 0.0, "reason": "cleared_empty_position"}
+
+    if bal <= 0.0 or cur_p <= 0.0 or est_val < 10000.0:
+        return {"changed": False, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "no_holding"}
+
+    missing_entry = cur_ep <= 0.0
+    ratio_hi = 1.0 + (max(5.0, float(anomaly_pct)) / 100.0)
+    ratio_lo = max(0.1, 1.0 - (max(5.0, float(anomaly_pct)) / 100.0))
+    anomalous_entry = (cur_ep > 0.0) and (cur_ep > cur_p * ratio_hi or cur_ep < cur_p * ratio_lo)
+    expected_inv = bal * cur_ep
+    invested_mismatch = (
+        cur_ep > 0.0
+        and cur_inv > 0.0
+        and (abs(cur_inv - expected_inv) / max(1.0, expected_inv) > 0.05)
+    )
+    needs_trade_sync = bool(force_trade_sync or missing_entry or anomalous_entry or invested_mismatch)
+
+    if not needs_trade_sync:
+        if cur_ep > 0.0 and cur_inv <= 0.0:
+            state.total_idr_invested = round(expected_inv, 2)
+            return {"changed": True, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "synced_total_invested"}
+        return {"changed": False, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "healthy"}
+
+    can_call_exchange = (
+        indodax_executor is not None
+        and not (getattr(indodax_executor, "dry_run", True) and not getattr(indodax_executor, "api_key", ""))
+        and hasattr(indodax_executor, "sync_average_entry_price")
+    )
+
+    if can_call_exchange:
+        synced = indodax_executor.sync_average_entry_price(
+            symbol,
+            bal,
+            current_price=cur_p,
+            force_refresh=force_trade_sync,
+            cache_ttl_sec=cache_ttl_sec,
+        )
+        if synced.get("ok") and float(synced.get("entry_price") or 0.0) > 0.0:
+            synced_ep = float(synced["entry_price"])
+            diff_pct = (abs(cur_ep - synced_ep) / synced_ep) if cur_ep > 0.0 else 1.0
+            if missing_entry or diff_pct > 0.02 or invested_mismatch:
+                old_ep = cur_ep
+                state.entry_price = synced_ep
+                state.total_idr_invested = round(bal * synced_ep, 2)
+
+                cur_hi = float(getattr(state, "highest_price_since_buy", 0.0) or 0.0)
+                if missing_entry or cur_hi <= 0.0 or cur_hi > max(synced_ep, cur_p) * 1.25 or cur_hi < synced_ep:
+                    state.highest_price_since_buy = max(synced_ep, cur_p)
+
+                synced_ts = float(synced.get("last_buy_time") or 0.0)
+                if (float(getattr(state, "last_buy_time", 0.0) or 0.0) <= 0.0) and synced_ts > 0.0:
+                    state.last_buy_time = synced_ts
+
+                if old_ep > synced_ep * 1.15:
+                    state.dca_completed_orders = int(synced.get("dca_orders_est") or 0)
+
+                if old_ep > 0.0 and diff_pct > 0.02:
+                    logging.warning(
+                        f"[SELF-HEAL] [{symbol}] entry_price dikoreksi Rp {old_ep:,.2f} -> Rp {synced_ep:,.2f} "
+                        f"(saldo {bal:.8f}, sumber: Indodax tradeHistory)"
+                    )
+                return {
+                    "changed": True,
+                    "healed": True,
+                    "old_entry_price": old_ep,
+                    "new_entry_price": synced_ep,
+                    "reason": "synced_from_trade_history",
+                }
+
+            if cur_inv <= 0.0 or invested_mismatch:
+                state.total_idr_invested = round(bal * cur_ep, 2)
+                return {"changed": True, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "aligned_total_invested"}
+            return {"changed": False, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "already_consistent"}
+
+    if cur_ep > 0.0 and (cur_inv <= 0.0 or invested_mismatch):
+        state.total_idr_invested = round(bal * cur_ep, 2)
+        return {"changed": True, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "aligned_total_invested_fallback"}
+    return {"changed": False, "healed": False, "old_entry_price": cur_ep, "new_entry_price": cur_ep, "reason": "trade_history_unavailable"}
 
 
 def get_all_tickers_idr(cache_ttl_sec: float = 30.0) -> dict:
@@ -714,11 +1016,16 @@ class IndodaxHandler:
             logging.info(
                 f"[DRY RUN] Eksekusi Beli Smart {order_mode.upper()} {symbol} Rp {amount_idr:,.0f} @ Rp {buy_price:,.0f}"
             )
+            sim_recv = round(float(amount_idr or 0.0) / buy_price, 8) if buy_price > 0 else 0.0
             return {
                 "status": "dry_run",
                 "side": "buy",
                 "executed_limit_price": round(buy_price, 6),
                 "actual_fill_price": round(buy_price, 6),
+                "receive_base": sim_recv,
+                "spend_rp": round(float(amount_idr or 0.0), 2),
+                "filled_idr": round(float(amount_idr or 0.0), 2),
+                "remain_rp": 0.0,
                 "order_mode": order_mode,
                 "estimated_fee_pct": est_fee_pct,
                 "is_fully_filled": True,
@@ -767,6 +1074,10 @@ class IndodaxHandler:
                 )
                 order["executed_limit_price"] = round(buy_price, 6)
                 order["actual_fill_price"] = meta["actual_fill_price"]
+                order["receive_base"] = meta["receive_base"]
+                order["spend_rp"] = meta["spend_rp"]
+                order["filled_idr"] = meta["filled_idr"]
+                order["remain_rp"] = meta["remain_rp"]
                 order["order_mode"] = meta["order_mode"]
                 order["estimated_fee_pct"] = meta["estimated_fee_pct"]
                 order["is_fully_filled"] = meta["is_fully_filled"]
@@ -870,6 +1181,131 @@ class IndodaxHandler:
             self.last_order_error = str(e)
             logging.error(f"Order Jual Indodax GAGAL: {e}")
             return {}
+
+    def get_trade_history(
+        self,
+        symbol: str,
+        count: int = 500,
+        force_refresh: bool = False,
+        cache_ttl_sec: float = 60.0,
+    ) -> dict:
+        """Mengambil riwayat eksekusi trade (tradeHistory) resmi Indodax per pair dengan cache & nonce lock."""
+        norm_sym = (symbol or "").strip().upper()
+        if not norm_sym or "/" not in norm_sym:
+            return {"ok": False, "trades": [], "fetched_at": 0.0, "error": "Invalid symbol"}
+        if self.dry_run and not self.api_key:
+            return {"ok": True, "trades": [], "fetched_at": time.time(), "error": ""}
+
+        cache_key = (self.api_key or "", norm_sym)
+        now = time.time()
+        if not force_refresh and self.api_key:
+            with _KEY_LOCKS_GUARD:
+                cached = _TRADE_HISTORY_CACHE.get(cache_key)
+                if cached and (now - float(cached.get("fetched_at") or 0.0) < cache_ttl_sec):
+                    return {
+                        "ok": True,
+                        "trades": [dict(t) for t in (cached.get("trades") or [])],
+                        "fetched_at": float(cached.get("fetched_at") or 0.0),
+                        "error": "",
+                    }
+
+        with _indodax_private_lock(self.api_key):
+            now = time.time()
+            if not force_refresh and self.api_key:
+                with _KEY_LOCKS_GUARD:
+                    cached = _TRADE_HISTORY_CACHE.get(cache_key)
+                    if cached and (now - float(cached.get("fetched_at") or 0.0) < cache_ttl_sec):
+                        return {
+                            "ok": True,
+                            "trades": [dict(t) for t in (cached.get("trades") or [])],
+                            "fetched_at": float(cached.get("fetched_at") or 0.0),
+                            "error": "",
+                        }
+
+            pair_id = norm_sym.replace("/", "_").lower()
+            try:
+                if getattr(self.exchange, "markets", None) and norm_sym in self.exchange.markets:
+                    pair_id = self.exchange.market(norm_sym).get("id") or pair_id
+            except Exception:
+                pass
+
+            params = {
+                "pair": pair_id,
+                "count": min(1000, max(10, int(count or 500))),
+                "order": "desc",
+            }
+            last_err = None
+            resp = None
+            for attempt in range(2):
+                try:
+                    if hasattr(self.exchange, "private_post_tradehistory"):
+                        resp = self.exchange.private_post_tradehistory(params)
+                    else:
+                        resp = self.exchange.privatePostTradeHistory(params)
+                    if isinstance(resp, dict) and str(resp.get("success", "1")) == "0":
+                        raise RuntimeError(str(resp.get("error") or resp))
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+                    if attempt == 0 and "nonce" in str(e).lower():
+                        time.sleep(0.2)
+                        continue
+                    break
+
+            if last_err is not None or not isinstance(resp, dict):
+                logging.warning(f"[{norm_sym}] Gagal mengambil Indodax tradeHistory: {last_err}")
+                return {"ok": False, "trades": [], "fetched_at": 0.0, "error": str(last_err)}
+
+            ret = resp.get("return") if isinstance(resp.get("return"), dict) else {}
+            raw_trades = ret.get("trades") or []
+            if isinstance(raw_trades, dict):
+                trades_list = [v for v in raw_trades.values() if isinstance(v, dict)]
+            elif isinstance(raw_trades, list):
+                trades_list = [t for t in raw_trades if isinstance(t, dict)]
+            else:
+                trades_list = []
+
+            fetched_at = time.time()
+            if self.api_key:
+                with _KEY_LOCKS_GUARD:
+                    _TRADE_HISTORY_CACHE[cache_key] = {
+                        "trades": [dict(t) for t in trades_list],
+                        "fetched_at": fetched_at,
+                    }
+            return {"ok": True, "trades": trades_list, "fetched_at": fetched_at, "error": ""}
+
+    def sync_average_entry_price(
+        self,
+        symbol: str,
+        current_coin_balance: float,
+        current_price: float = 0.0,
+        force_refresh: bool = False,
+        cache_ttl_sec: float = 60.0,
+    ) -> dict:
+        """Hitung ulang harga beli rata-rata aktual dari Indodax tradeHistory untuk posisi terbuka."""
+        norm_sym = (symbol or "").strip().upper()
+        base_coin = norm_sym.split("/")[0] if "/" in norm_sym else norm_sym
+        hist = self.get_trade_history(
+            norm_sym,
+            count=500,
+            force_refresh=force_refresh,
+            cache_ttl_sec=cache_ttl_sec,
+        )
+        if not hist.get("ok"):
+            return {
+                "ok": False,
+                "entry_price": 0.0,
+                "matched_qty": 0.0,
+                "total_idr_invested": 0.0,
+                "error": hist.get("error", ""),
+            }
+        return compute_weighted_entry_from_trades(
+            hist.get("trades") or [],
+            current_coin_balance=current_coin_balance,
+            base_coin=base_coin,
+            current_price=current_price,
+        )
 
     def has_open_orders(self, symbol: str) -> bool:
         """Mengecek apakah koin ini memiliki order aktif (pending) di pasar."""

@@ -30,6 +30,7 @@ from exchange_handler import (
     build_persisted_balances_payload,
     get_all_tickers_idr,
     get_btc_regime_status,
+    reconcile_position_entry_price,
 )
 from news_scraper import NewsScraper
 from onchain_radar import (
@@ -208,6 +209,133 @@ def _resolve_user_live_balance(
     }
 
 
+def _extract_total_coin_balance(balances_payload: dict, base_coin: str) -> float:
+    """Ambil total saldo koin (free + used/hold) secara aman dari payload balances."""
+    if not isinstance(balances_payload, dict) or not base_coin:
+        return 0.0
+    sym_u = str(base_coin).upper()
+    sym_l = sym_u.lower()
+    total_raw = balances_payload.get("_total")
+    if isinstance(total_raw, dict):
+        try:
+            tv = float(total_raw.get(sym_u) or total_raw.get(sym_l) or 0.0)
+            if tv > 0.0:
+                return tv
+        except (TypeError, ValueError):
+            pass
+    try:
+        free_v = float(balances_payload.get(sym_u) or balances_payload.get(sym_l) or 0.0)
+    except (TypeError, ValueError):
+        free_v = 0.0
+    used_raw = balances_payload.get("_used")
+    used_v = 0.0
+    if isinstance(used_raw, dict):
+        try:
+            used_v = float(used_raw.get(sym_u) or used_raw.get(sym_l) or 0.0)
+        except (TypeError, ValueError):
+            used_v = 0.0
+    return max(0.0, free_v + used_v)
+
+
+def _reconcile_user_states_entry_prices(
+    db,
+    user_id: str,
+    states: list,
+    live_bal: dict,
+    force_trade_sync: bool = False,
+) -> list:
+    """
+    Self-healing & sinkronisasi otomatis entry_price/total_idr_invested dari Indodax tradeHistory.
+    Zero-overhead untuk posisi sehat (hanya memanggil Indodax tradeHistory jika ada anomali,
+    entry_price kosong saat memegang koin, total_idr_invested tidak konsisten, atau force_trade_sync=True).
+    """
+    if not states or not isinstance(live_bal, dict):
+        return []
+    balances_payload = live_bal.get("balances_payload") or {}
+    if not balances_payload:
+        return []
+
+    price_map = {}
+    need_tickers = False
+    for st in states:
+        if not st.symbol or "/" not in st.symbol:
+            continue
+        base_coin = st.symbol.split("/")[0].upper()
+        bal = _extract_total_coin_balance(balances_payload, base_coin)
+        cp = float(st.current_price or 0.0)
+        if cp > 0.0:
+            price_map[base_coin] = cp
+        elif bal > 0.0:
+            need_tickers = True
+
+    if need_tickers:
+        for k, v in (get_all_tickers_idr() or {}).items():
+            if k not in price_map and float(v or 0.0) > 0.0:
+                price_map[k] = float(v)
+
+    executor = None
+    executor_checked = False
+    any_changed = False
+    healed_list = []
+
+    for st in states:
+        if not st.symbol or "/" not in st.symbol:
+            continue
+        base_coin = st.symbol.split("/")[0].upper()
+        bal = _extract_total_coin_balance(balances_payload, base_coin)
+        cur_p = float(st.current_price or price_map.get(base_coin, 0.0) or 0.0)
+        if bal <= 0.0 or cur_p <= 0.0 or (bal * cur_p) < 10000.0:
+            continue
+
+        cur_ep = float(st.entry_price or 0.0)
+        cur_inv = float(st.total_idr_invested or 0.0)
+        missing_ep = cur_ep <= 0.0
+        anomalous_ep = cur_ep > 0.0 and (cur_ep > cur_p * 1.25 or cur_ep < cur_p * 0.75)
+        expected_inv = bal * cur_ep
+        inv_mismatch = cur_ep > 0.0 and cur_inv > 0.0 and (abs(cur_inv - expected_inv) / max(1.0, expected_inv) > 0.05)
+
+        if force_trade_sync or missing_ep or anomalous_ep or inv_mismatch:
+            if not executor_checked:
+                executor_checked = True
+                api_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_API_KEY").first()
+                sec_conf = db.query(AppConfig).filter_by(user_id=user_id, key="INDODAX_SECRET_KEY").first()
+                if api_conf and sec_conf and (api_conf.value or "").strip() and (sec_conf.value or "").strip():
+                    executor = IndodaxHandler(
+                        api_key=api_conf.value.strip(),
+                        secret_key=sec_conf.value.strip(),
+                        dry_run=False,
+                    )
+
+            res = reconcile_position_entry_price(
+                st,
+                bal,
+                cur_p,
+                indodax_executor=executor,
+                force_trade_sync=force_trade_sync,
+                has_open_orders=False,
+                allow_clear_zero_balance=False,
+            )
+            if res.get("changed"):
+                any_changed = True
+                if res.get("healed"):
+                    healed_list.append({
+                        "symbol": st.symbol,
+                        "old_entry_price": res.get("old_entry_price", 0.0),
+                        "new_entry_price": res.get("new_entry_price", 0.0),
+                        "reason": res.get("reason", ""),
+                    })
+        elif cur_ep > 0.0 and cur_inv <= 0.0:
+            st.total_idr_invested = round(expected_inv, 2)
+            any_changed = True
+
+    if any_changed:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+    return healed_list
+
+
 def _fetch_user_open_orders(
     db,
     user_id: str,
@@ -379,6 +507,7 @@ def get_bot_status(user_id: str = Depends(verify_token)):
         cooldown_hours = float(os.getenv('COOLDOWN_HOURS', 2.0))
         states = db.query(BotState).filter_by(user_id=user_id).all()
         live_bal = _resolve_user_live_balance(db, user_id, states, force_refresh=False)
+        _reconcile_user_states_entry_prices(db, user_id, states, live_bal, force_trade_sync=False)
         shared_balances = live_bal["balances_payload"]
         cycle_rows = db.query(AgentCycleState).filter_by(user_id=user_id).all()
         cycle_map = {r.agent_id: r for r in cycle_rows}
@@ -1129,12 +1258,21 @@ def update_bot_config(symbol_path: str, config: BotConfigUpdate, user_id: str = 
         if config.is_active is not None:
             state.is_active = 1 if config.is_active else 0
         if config.entry_price is not None:
-            state.entry_price = config.entry_price
-            state.total_idr_invested = 0.0
-            if config.entry_price > 0 and (state.last_buy_time or 0.0) == 0.0:
-                import time
-                state.last_buy_time = time.time()
-            elif config.entry_price == 0:
+            new_ep = float(config.entry_price)
+            if new_ep < 0.0:
+                raise HTTPException(status_code=400, detail="entry_price tidak boleh negatif")
+            state.entry_price = new_ep
+            if new_ep > 0.0:
+                parsed_bal = _parse_balance_json(getattr(state, "balances", None))
+                base_coin = state.symbol.split("/")[0].upper() if state.symbol and "/" in state.symbol else ""
+                coin_bal = _extract_total_coin_balance(parsed_bal, base_coin)
+                state.total_idr_invested = round(coin_bal * new_ep, 2) if coin_bal > 0.0 else 0.0
+                if config.highest_price_since_buy is None:
+                    state.highest_price_since_buy = max(new_ep, float(state.current_price or 0.0))
+                if (state.last_buy_time or 0.0) == 0.0:
+                    state.last_buy_time = time.time()
+            else:
+                state.total_idr_invested = 0.0
                 state.last_buy_time = 0.0
                 state.highest_price_since_buy = 0.0
                 state.dca_completed_orders = 0
@@ -1405,6 +1543,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
     max_open_coins = int(max_c_conf.value) if max_c_conf and max_c_conf.value else 5
 
     live_bal = _resolve_user_live_balance(db, user_id, states, force_refresh=False)
+    _reconcile_user_states_entry_prices(db, user_id, states, live_bal, force_trade_sync=False)
     idr_balance = live_bal["idr_total"]
     crypto_value = live_bal["crypto_value_idr"]
     live_total_map = (
@@ -2262,6 +2401,7 @@ def sync_indodax_balance(user_id: str = Depends(verify_token)):
     try:
         states = db.query(BotState).filter_by(user_id=user_id).all()
         live_bal = _resolve_user_live_balance(db, user_id, states, force_refresh=True)
+        healed_entries = _reconcile_user_states_entry_prices(db, user_id, states, live_bal, force_trade_sync=True)
         return {
             "status": "ok" if live_bal["source"] == "indodax_live" else "fallback",
             "idr_free": live_bal["idr_free"],
@@ -2271,6 +2411,7 @@ def sync_indodax_balance(user_id: str = Depends(verify_token)):
             "total_asset_idr": live_bal["total_asset_idr"],
             "source": live_bal["source"],
             "synced_at": live_bal["synced_at"],
+            "healed_entries": healed_entries,
             "error": live_bal["error"],
         }
     finally:

@@ -14,7 +14,9 @@ from exchange_handler import (
     IndodaxHandler,
     build_persisted_balances_payload,
     compute_net_realized_pnl_pct,
+    compute_weighted_average_entry,
     get_btc_regime_status,
+    reconcile_position_entry_price,
 )
 from strategy import MovingAverageStrategy, RSIBreakoutStrategy, BollingerBandsStrategy, GridTradingStrategy, compute_rsi
 from database import init_db, BotState, TradeHistory, AppConfig, Notification, AgentCycleState, OfficeDecisionLog, get_wib_time
@@ -63,6 +65,7 @@ last_news_ai_times = {}
 user_news_digests = {}
 last_rail_notif_times = {}
 pending_buy_order_times = {}
+pending_buy_meta = {}
 pending_sell_order_times = {}
 pending_sell_meta = {}
 coin_entry_fee_pct = {}
@@ -418,11 +421,111 @@ def process_coin_for_user(user_id, symbol_indodax):
                     else:
                         signal = "HOLD"
 
+        # ==== SINKRONISASI SALDO AKTUAL & SELF-HEALING ENTRY PRICE (SEBELUM TP/SL/DCA) ====
+        bal_details = indodax_executor.get_balance_details()
+        balances_ok = bool(bal_details.get("ok"))
+        balances = bal_details.get("free", {}) if balances_ok else {}
+        total_balances = bal_details.get("total", {}) if balances_ok else {}
+        idr_bal = float(balances.get('IDR', 0.0) or 0.0)
+        asset_bal = float(balances.get(koin_utama, 0.0) or 0.0)
+        total_asset_bal = float(total_balances.get(koin_utama, asset_bal) or asset_bal)
+        estimated_value_idr = asset_bal * current_price_idr
+        estimated_total_value_idr = total_asset_bal * current_price_idr
+
+        # Rekonsiliasi pending Maker BUY / DCA order yang terisi atau kedaluwarsa
+        if mem_key in pending_buy_order_times and not DRY_RUN:
+            bmeta = pending_buy_meta.get(mem_key) or {}
+            prev_qty = float(bmeta.get("prev_qty") or 0.0)
+            is_dca_pending = bool(bmeta.get("is_dca", False))
+            delta_qty = max(0.0, total_asset_bal - prev_qty)
+            has_open_buy = indodax_executor.has_open_orders(symbol_indodax)
+
+            if balances_ok and (delta_qty * current_price_idr >= 1000.0) and (not has_open_buy or delta_qty * current_price_idr >= 10000.0):
+                rec_fill = reconcile_position_entry_price(
+                    state,
+                    total_asset_bal,
+                    current_price_idr,
+                    indodax_executor=indodax_executor,
+                    force_trade_sync=True,
+                    has_open_orders=has_open_buy,
+                    allow_clear_zero_balance=False,
+                )
+                if not rec_fill.get("healed"):
+                    fallback_lp = float(bmeta.get("limit_price") or current_price_idr)
+                    new_avg, new_qty, new_cost = compute_weighted_average_entry(
+                        prev_qty,
+                        float(state.entry_price or 0.0),
+                        delta_qty,
+                        fallback_lp,
+                    )
+                    if new_avg > 0:
+                        state.entry_price = new_avg
+                        state.total_idr_invested = round((total_asset_bal if total_asset_bal > 0 else new_qty) * new_avg, 2)
+                        state.highest_price_since_buy = max(float(state.highest_price_since_buy or 0.0), new_avg, current_price_idr)
+                if not has_open_buy:
+                    pending_buy_order_times.pop(mem_key, None)
+                    pending_buy_meta.pop(mem_key, None)
+                    fill_nom_idr = delta_qty * float(state.entry_price or current_price_idr)
+                    if is_dca_pending:
+                        dca_stage = int(bmeta.get("dca_stage") or ((state.dca_completed_orders or 0) + 1))
+                        state.dca_completed_orders = max(int(state.dca_completed_orders or 0), dca_stage)
+                        db_session.add(TradeHistory(
+                            user_id=user_id,
+                            symbol=symbol_indodax,
+                            action=f"BUY (DCA {dca_stage})",
+                            price=float(bmeta.get("limit_price") or state.entry_price or current_price_idr),
+                            nominal=f"Rp {fill_nom_idr:,.0f}",
+                        ))
+                    else:
+                        if float(state.last_buy_time or 0.0) <= 0.0:
+                            state.last_buy_time = time.time()
+                        db_session.add(TradeHistory(
+                            user_id=user_id,
+                            symbol=symbol_indodax,
+                            action="BUY",
+                            price=float(state.entry_price or current_price_idr),
+                            nominal=f"Rp {fill_nom_idr:,.0f}",
+                        ))
+                else:
+                    # Sebagian sudah terisi, perbarui baseline prev_qty untuk sisa order
+                    bmeta["prev_qty"] = total_asset_bal
+                    pending_buy_meta[mem_key] = bmeta
+                db_session.commit()
+            elif not has_open_buy and balances_ok and (delta_qty * current_price_idr < 1000.0):
+                pending_buy_order_times.pop(mem_key, None)
+                pending_buy_meta.pop(mem_key, None)
+                if (state.entry_price or 0.0) <= 0.0:
+                    last_signals[mem_key] = "HOLD"
+            elif (time.time() - pending_buy_order_times[mem_key] >= 1800) or (signal == "SELL" and not is_dca_pending):
+                indodax_executor.cancel_all_open_orders(symbol_indodax)
+                pending_buy_order_times.pop(mem_key, None)
+                pending_buy_meta.pop(mem_key, None)
+                if (state.entry_price or 0.0) <= 0.0:
+                    last_signals[mem_key] = "HOLD"
+
+        # Self-healing entry_price / total_idr_invested dari Indodax tradeHistory sebelum risiko & SL dievaluasi
+        if not DRY_RUN and balances_ok and mem_key not in pending_sell_order_times:
+            has_open_ord_check = (mem_key in pending_buy_order_times) or (
+                estimated_total_value_idr < 1000.0
+                and (state.entry_price or 0.0) > 0.0
+                and indodax_executor.has_open_orders(symbol_indodax)
+            )
+            rec_state = reconcile_position_entry_price(
+                state,
+                total_asset_bal,
+                current_price_idr,
+                indodax_executor=indodax_executor,
+                force_trade_sync=False,
+                has_open_orders=has_open_ord_check,
+                allow_clear_zero_balance=True,
+            )
+            if rec_state.get("changed"):
+                if rec_state.get("reason") == "cleared_empty_position":
+                    coin_entry_fee_pct.pop(mem_key, None)
+                    last_signals[mem_key] = "HOLD"
+                db_session.commit()
+
         # ==== RISK MANAGEMENT (TP/SL) ====
-        if (state.entry_price or 0.0) > 0 and (state.total_idr_invested or 0.0) == 0.0:
-            asset_bal_sync = indodax_executor.get_balance().get(koin_utama, 0)
-            if asset_bal_sync > 0: state.total_idr_invested = asset_bal_sync * state.entry_price
-                
         entry_price = state.entry_price or 0.0
         is_hard_risk_exit = False
         if entry_price > 0:
@@ -453,16 +556,19 @@ def process_coin_for_user(user_id, symbol_indodax):
             if signal != "SELL" and state.use_dca:
                 dca_count = state.dca_completed_orders or 0
                 max_orders = state.dca_max_orders or 3
-                if dca_count < max_orders:
+                has_pending_dca_or_order = (mem_key in pending_buy_order_times) or (
+                    (not DRY_RUN) and indodax_executor.has_open_orders(symbol_indodax)
+                )
+                if dca_count < max_orders and not has_pending_dca_or_order:
                     step_pct = state.dca_step_pct or 3.0
                     drop_threshold = step_pct * (dca_count + 1)
                     
                     if pnl_pct <= -drop_threshold:
                         volume_scale = state.dca_volume_scale or 1.0
                         dca_amount = coin_buy_amount * (volume_scale ** dca_count)
-                        idr_bal_dca = indodax_executor.get_balance().get('IDR', 0)
+                        idr_bal_dca = idr_bal if balances_ok else indodax_executor.get_balance().get('IDR', 0)
                         
-                        if idr_bal_dca >= dca_amount or DRY_RUN:
+                        if (idr_bal_dca >= dca_amount and dca_amount >= INDODAX_MIN_ORDER_IDR) or DRY_RUN:
                             dca_approved = True
                             dca_limit_price = None
                             if autonomy_cfg["ai_autonomous_enabled"]:
@@ -489,24 +595,108 @@ def process_coin_for_user(user_id, symbol_indodax):
                                         f"[{user_id}] [{symbol_indodax}] DCA #{dca_count+1} DIVETO AI: {dca_gate.get('reason')}"
                                     )
                             if dca_approved:
+                                prev_total_qty = total_asset_bal
                                 order = indodax_executor.place_buy_order(
                                     symbol_indodax, dca_amount, limit_price=dca_limit_price
                                 )
                                 if order:
-                                    msg = f"[{user_id}] 🛒 **DCA / SAFETY ORDER!**\nTarget: {symbol_indodax}\nTahap: #{dca_count+1}\nNominal: Rp {dca_amount:,.0f}"
-                                    notifier.send_message(user_id, msg)
-                                    state.total_idr_invested = (state.total_idr_invested or 0.0) + dca_amount
-                                    state.dca_completed_orders = dca_count + 1
-                                    
-                                    time.sleep(2)
-                                    new_asset_bal = indodax_executor.get_balance(force_refresh=True).get(koin_utama, 0)
-                                    if new_asset_bal > 0:
-                                        new_avg_price = state.total_idr_invested / new_asset_bal
-                                        state.entry_price, state.highest_price_since_buy = new_avg_price, new_avg_price
-                                        
-                                    dca_exec_p = float(order.get("executed_limit_price") or current_price_idr) if isinstance(order, dict) else current_price_idr
-                                    db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action=f"BUY (DCA {dca_count+1})", price=dca_exec_p, nominal=f"Rp {dca_amount:,.0f}"))
-                                    db_session.commit()
+                                    dca_exec_p = float(
+                                        order.get("actual_fill_price") or order.get("executed_limit_price") or current_price_idr
+                                    ) if isinstance(order, dict) else current_price_idr
+                                    if dca_exec_p <= 0:
+                                        dca_exec_p = current_price_idr
+
+                                    if DRY_RUN:
+                                        prev_sim_qty = (
+                                            (float(state.total_idr_invested or 0.0) / entry_price)
+                                            if (float(state.total_idr_invested or 0.0) > 0 and entry_price > 0)
+                                            else 0.0
+                                        )
+                                        sim_add_qty = dca_amount / dca_exec_p
+                                        new_avg_price, _new_qty, new_cost = compute_weighted_average_entry(
+                                            prev_sim_qty, entry_price, sim_add_qty, dca_exec_p, added_cost_idr=dca_amount
+                                        )
+                                        state.entry_price = new_avg_price
+                                        state.highest_price_since_buy = max(new_avg_price, current_price_idr)
+                                        state.total_idr_invested = new_cost
+                                        state.dca_completed_orders = dca_count + 1
+                                        entry_price = new_avg_price
+                                        pnl_pct = ((current_price_idr - entry_price) / entry_price) * 100
+                                        msg = f"[{user_id}] 🛒 **DCA / SAFETY ORDER!**\nTarget: {symbol_indodax}\nTahap: #{dca_count+1}\nNominal: Rp {dca_amount:,.0f}"
+                                        notifier.send_message(user_id, msg)
+                                        db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action=f"BUY (DCA {dca_count+1})", price=dca_exec_p, nominal=f"Rp {dca_amount:,.0f}"))
+                                        db_session.commit()
+                                    else:
+                                        is_filled = bool(order.get("is_fully_filled", False)) if isinstance(order, dict) else False
+                                        receive_base = float(order.get("receive_base") or 0.0) if isinstance(order, dict) else 0.0
+                                        spend_rp = float(order.get("spend_rp") or 0.0) if isinstance(order, dict) else 0.0
+                                        if not is_filled:
+                                            time.sleep(2)
+                                        post_details = indodax_executor.get_balance_details(force_refresh=True)
+                                        if post_details.get("ok"):
+                                            bal_details = post_details
+                                            balances_ok = True
+                                            balances = bal_details.get("free", {})
+                                            total_balances = bal_details.get("total", {})
+                                            idr_bal = float(balances.get('IDR', 0.0) or 0.0)
+                                            asset_bal = float(balances.get(koin_utama, 0.0) or 0.0)
+                                            total_asset_bal = float(total_balances.get(koin_utama, asset_bal) or asset_bal)
+                                            estimated_value_idr = asset_bal * current_price_idr
+                                            estimated_total_value_idr = total_asset_bal * current_price_idr
+
+                                        delta_qty = max(0.0, total_asset_bal - prev_total_qty)
+                                        actual_added_qty = max(receive_base, delta_qty)
+                                        actual_added_val = actual_added_qty * dca_exec_p
+
+                                        if actual_added_val >= 1000.0:
+                                            # Hanya perbarui rata-rata dari kuantitas yang BENAR-BENAR terisi!
+                                            actual_added_cost = (
+                                                spend_rp
+                                                if (spend_rp > 0 and receive_base > 0 and delta_qty <= receive_base * 1.05)
+                                                else actual_added_val
+                                            )
+                                            new_avg_price, _new_qty, new_cost = compute_weighted_average_entry(
+                                                prev_total_qty,
+                                                entry_price,
+                                                actual_added_qty,
+                                                dca_exec_p,
+                                                added_cost_idr=actual_added_cost,
+                                            )
+                                            state.entry_price = new_avg_price
+                                            state.highest_price_since_buy = max(new_avg_price, current_price_idr)
+                                            state.total_idr_invested = round(
+                                                (total_asset_bal * new_avg_price) if total_asset_bal > 0 else new_cost, 2
+                                            )
+                                            state.dca_completed_orders = dca_count + 1
+                                            entry_price = new_avg_price
+                                            pnl_pct = ((current_price_idr - entry_price) / entry_price) * 100
+                                            msg = f"[{user_id}] 🛒 **DCA / SAFETY ORDER TERISI!**\nTarget: {symbol_indodax}\nTahap: #{dca_count+1}\nNominal Terisi: Rp {actual_added_cost:,.0f}\nEntry Avg Baru: Rp {new_avg_price:,.0f}"
+                                            notifier.send_message(user_id, msg)
+                                            db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action=f"BUY (DCA {dca_count+1})", price=dca_exec_p, nominal=f"Rp {actual_added_cost:,.0f}"))
+                                            if not is_filled:
+                                                pending_buy_order_times[mem_key] = time.time()
+                                                pending_buy_meta[mem_key] = {
+                                                    "limit_price": dca_exec_p,
+                                                    "amount_idr": dca_amount,
+                                                    "prev_qty": total_asset_bal,
+                                                    "is_dca": True,
+                                                    "dca_stage": dca_count + 1,
+                                                }
+                                            db_session.commit()
+                                        else:
+                                            # Order Maker DCA masih resting (belum terisi): JANGAN gelembungkan total_idr_invested / entry_price!
+                                            pending_buy_order_times[mem_key] = time.time()
+                                            pending_buy_meta[mem_key] = {
+                                                "limit_price": dca_exec_p,
+                                                "amount_idr": dca_amount,
+                                                "prev_qty": prev_total_qty,
+                                                "is_dca": True,
+                                                "dca_stage": dca_count + 1,
+                                            }
+                                            notifier.send_message(
+                                                user_id,
+                                                f"[{user_id}] 🟡 **ORDER DCA MAKER #{dca_count+1} DIPASANG!**\nTarget: {symbol_indodax}\nHarga Limit: Rp {dca_exec_p:,.0f}\nNominal: Rp {dca_amount:,.0f}\nMenunggu terisi (entry price tidak diubah sebelum terisi).",
+                                            )
             
             # Trailing Stop Loss (Hanya aktif setelah profit puncak melewati threshold aktivasi)
             if signal != "SELL" and getattr(state, 'use_trailing_stop', 0):
@@ -654,18 +844,8 @@ def process_coin_for_user(user_id, symbol_indodax):
                 db_session.commit()
 
         logging.info(f"[{user_id}] [{symbol_indodax}] Harga: Rp {current_price_idr:,.0f} | Sinyal: {signal}")
-        
-        # Eksekusi Beli / Jual
-        bal_details = indodax_executor.get_balance_details()
-        balances_ok = bool(bal_details.get("ok"))
-        balances = bal_details.get("free", {}) if balances_ok else {}
-        total_balances = bal_details.get("total", {}) if balances_ok else {}
-        idr_bal = float(balances.get('IDR', 0.0) or 0.0)
-        asset_bal = float(balances.get(koin_utama, 0.0) or 0.0)
-        total_asset_bal = float(total_balances.get(koin_utama, asset_bal) or asset_bal)
-        estimated_value_idr = asset_bal * current_price_idr
-        estimated_total_value_idr = total_asset_bal * current_price_idr
 
+        # Eksekusi Beli / Jual (bal_details sudah ditarik & direkonsiliasi di atas)
         skip_sell_execution = False
         force_taker_sell = False
         if mem_key in pending_sell_order_times:
@@ -720,20 +900,6 @@ def process_coin_for_user(user_id, symbol_indodax):
                 else:
                     skip_sell_execution = True
 
-        if balances_ok and mem_key not in pending_sell_order_times and estimated_total_value_idr < 1000 and (state.entry_price or 0.0) > 0:
-            if not indodax_executor.has_open_orders(symbol_indodax):
-                state.entry_price, state.highest_price_since_buy, state.last_buy_time, state.total_idr_invested, state.dca_completed_orders = 0.0, 0.0, 0.0, 0.0, 0
-                coin_entry_fee_pct.pop(mem_key, None)
-                last_signals[mem_key] = "HOLD"
-                db_session.commit()
-
-        # Batalkan Limit Order BUY yang belum terisi jika kedaluwarsa (>=30 menit) atau sinyal berubah SELL
-        if (state.entry_price or 0.0) == 0.0 and estimated_value_idr < 10000 and mem_key in pending_buy_order_times:
-            if (time.time() - pending_buy_order_times[mem_key] >= 1800) or signal == "SELL":
-                indodax_executor.cancel_all_open_orders(symbol_indodax)
-                pending_buy_order_times.pop(mem_key, None)
-                last_signals[mem_key] = "HOLD"
-
         if signal == "BUY" and last_signals[mem_key] != "BUY":
             if not DRY_RUN and idr_bal >= INDODAX_MIN_ORDER_IDR:
                 _min_idr, max_idr, _ = compute_coin_capital_bounds(idr_bal)
@@ -759,6 +925,7 @@ def process_coin_for_user(user_id, symbol_indodax):
 
                 indodax_executor.cancel_all_open_orders(symbol_indodax)
                 time.sleep(1)
+                prev_total_qty_buy = total_asset_bal
                 buy_order = indodax_executor.place_buy_order(
                     symbol_indodax,
                     effective_buy_amount,
@@ -775,22 +942,78 @@ def process_coin_for_user(user_id, symbol_indodax):
                     coin_entry_fee_pct[mem_key] = float(
                         buy_order.get("estimated_fee_pct") or INDODAX_MAKER_FEE_PCT
                     ) if isinstance(buy_order, dict) else INDODAX_MAKER_FEE_PCT
-                    pending_buy_order_times[mem_key] = time.time()
-                    notifier.send_message(
-                        user_id,
-                        f"[{user_id}] 🟢 **SINYAL BELI (SMART {buy_mode_label})!**\nTarget: {symbol_indodax}\nHarga Limit/Fill: Rp {exec_price:,.0f}\nNominal: Rp {effective_buy_amount:,.0f}",
-                    )
                     last_signals[mem_key] = "BUY"
-                    state.entry_price = exec_price
-                    state.highest_price_since_buy = exec_price
-                    state.last_buy_time = time.time()
-                    state.total_idr_invested = effective_buy_amount
-                    state.dca_completed_orders = 0
-                    db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="BUY", price=exec_price, nominal=f"Rp {effective_buy_amount:,.0f}"))
-                    post_details = indodax_executor.get_balance_details(force_refresh=True)
-                    if post_details.get("ok"):
-                        bal_details = post_details
-                        balances_ok = True
+
+                    if DRY_RUN:
+                        notifier.send_message(
+                            user_id,
+                            f"[{user_id}] 🟢 **SINYAL BELI (SMART {buy_mode_label})!**\nTarget: {symbol_indodax}\nHarga Limit/Fill: Rp {exec_price:,.0f}\nNominal: Rp {effective_buy_amount:,.0f}",
+                        )
+                        state.entry_price = exec_price
+                        state.highest_price_since_buy = exec_price
+                        state.last_buy_time = time.time()
+                        state.total_idr_invested = effective_buy_amount
+                        state.dca_completed_orders = 0
+                        db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="BUY", price=exec_price, nominal=f"Rp {effective_buy_amount:,.0f}"))
+                    else:
+                        is_filled = bool(buy_order.get("is_fully_filled", False)) if isinstance(buy_order, dict) else False
+                        receive_base = float(buy_order.get("receive_base") or 0.0) if isinstance(buy_order, dict) else 0.0
+                        spend_rp = float(buy_order.get("spend_rp") or 0.0) if isinstance(buy_order, dict) else 0.0
+                        post_details = indodax_executor.get_balance_details(force_refresh=True)
+                        post_total_qty = prev_total_qty_buy + receive_base
+                        if post_details.get("ok"):
+                            bal_details = post_details
+                            balances_ok = True
+                            post_total_qty = float((post_details.get("total") or {}).get(koin_utama, 0.0) or 0.0)
+                        delta_qty_buy = max(0.0, post_total_qty - prev_total_qty_buy)
+                        filled_qty_buy = max(receive_base, delta_qty_buy)
+                        use_spend_rp = (
+                            spend_rp > 0.0
+                            and receive_base > 0.0
+                            and delta_qty_buy <= receive_base * 1.05
+                        )
+                        filled_val_idr = spend_rp if use_spend_rp else (filled_qty_buy * exec_price)
+
+                        if filled_val_idr >= 1000.0:
+                            new_avg_buy, new_qty_buy, _new_cost_buy = compute_weighted_average_entry(
+                                prev_total_qty_buy,
+                                float(state.entry_price or 0.0),
+                                filled_qty_buy,
+                                exec_price,
+                                added_cost_idr=filled_val_idr,
+                            )
+                            state.entry_price = new_avg_buy
+                            state.highest_price_since_buy = max(new_avg_buy, current_price_idr)
+                            state.last_buy_time = time.time()
+                            actual_held = post_total_qty if post_total_qty > 0 else new_qty_buy
+                            state.total_idr_invested = round(actual_held * new_avg_buy, 2)
+                            state.dca_completed_orders = 0
+                            notifier.send_message(
+                                user_id,
+                                f"[{user_id}] 🟢 **SINYAL BELI TERISI (SMART {buy_mode_label})!**\nTarget: {symbol_indodax}\nHarga Fill: Rp {new_avg_buy:,.0f}\nNominal Terisi: Rp {filled_val_idr:,.0f}",
+                            )
+                            db_session.add(TradeHistory(user_id=user_id, symbol=symbol_indodax, action="BUY", price=new_avg_buy, nominal=f"Rp {filled_val_idr:,.0f}"))
+                            if not is_filled:
+                                pending_buy_order_times[mem_key] = time.time()
+                                pending_buy_meta[mem_key] = {
+                                    "limit_price": exec_price,
+                                    "amount_idr": effective_buy_amount,
+                                    "prev_qty": post_total_qty,
+                                    "is_dca": False,
+                                }
+                        else:
+                            # Order Maker BUY masih resting di orderbook: tunda pencatatan entry_price hingga benar-benar terisi
+                            pending_buy_order_times[mem_key] = time.time()
+                            pending_buy_meta[mem_key] = {
+                                "limit_price": exec_price,
+                                "amount_idr": effective_buy_amount,
+                                "prev_qty": prev_total_qty_buy,
+                                "is_dca": False,
+                            }
+                            notifier.send_message(
+                                user_id,
+                                f"[{user_id}] 🟡 **ORDER BELI MAKER DIPASANG!**\nTarget: {symbol_indodax}\nHarga Limit: Rp {exec_price:,.0f}\nNominal: Rp {effective_buy_amount:,.0f}\nAuto-cancel jika belum terisi dalam 30 menit.",
+                            )
                 elif not DRY_RUN:
                     _record_order_failure_alert(db_session, user_id, symbol_indodax, mem_key, "BUY", indodax_executor)
             else:
@@ -801,7 +1024,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                     last_buy_skip_log_times[mem_key] = time.time()
                 
         elif signal == "SELL" and last_signals[mem_key] != "SELL" and not skip_sell_execution:
-            if estimated_value_idr >= 10000 or DRY_RUN:
+            if estimated_total_value_idr >= 10000 or DRY_RUN:
                 indodax_executor.cancel_all_open_orders(symbol_indodax)
                 time.sleep(1)
                 asset_bal = indodax_executor.get_balance(force_refresh=True).get(koin_utama, 0)
