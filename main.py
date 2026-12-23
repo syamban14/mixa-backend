@@ -590,6 +590,19 @@ def process_coin_for_user(user_id, symbol_indodax):
                 df_history = df_history.assign(timestamp=df_history['timestamp'].astype(str))
                 state.chart_data = df_history.to_json(orient='records')
                 state.last_update = get_wib_time()
+                upsert_agent_state(
+                    db_session,
+                    user_id=user_id,
+                    agent_id=coin_specialist_id(symbol_indodax),
+                    symbol=symbol_indodax,
+                    role=f"Coin Execution Specialist ({symbol_indodax})",
+                    state="alert",
+                    action="HOLD",
+                    confidence=100,
+                    position_size_mult=1.0,
+                    headline=f"{symbol_indodax} sedang {status_word} di Indodax — eksekusi ditunda otomatis.",
+                    commit=False,
+                )
                 if time.time() - last_maint_notif_times.get(mem_key, 0.0) >= 1800:
                     db_session.add(Notification(
                         user_id=user_id,

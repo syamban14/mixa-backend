@@ -1787,6 +1787,8 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
     fm_details = _load_agent_details(db_session, user_id, "fund_manager")
     fm_details["latest_meeting"] = meeting_summary
     fm_details["war_room_recommendations"] = ai_recs
+    fm_details["meeting_idr_free"] = round(float(idr_balance or 0.0), 2)
+    fm_details["meeting_held_coins"] = sorted([s.split("/")[0].upper() for s in protected_symbols if s])
 
     upsert_agent_state(
         db_session,

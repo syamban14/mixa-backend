@@ -767,6 +767,25 @@ def record_manual_trade_history(req: ManualTradeRequest, user_id: str = Depends(
                 state.dca_completed_orders = 0
                 state.signal = "HOLD"
 
+            spec_row = db.query(AgentCycleState).filter_by(user_id=user_id, agent_id=coin_specialist_id(norm_sym)).first()
+            if spec_row:
+                spec_row.state = "monitoring"
+                spec_row.action = "HOLD"
+                spec_row.headline = f"{norm_sym} terjual manual ({nominal_label}). Memantau peluang entry berikutnya."
+                spec_row.updated_at = now_wib
+
+            fm_row = db.query(AgentCycleState).filter_by(user_id=user_id, agent_id="fund_manager").first()
+            if fm_row and fm_row.details_json:
+                try:
+                    fm_d = json.loads(fm_row.details_json)
+                    if isinstance(fm_d, dict):
+                        fm_d.pop("meeting_idr_free", None)
+                        fm_d.pop("meeting_held_coins", None)
+                        fm_row.details_json = json.dumps(fm_d, ensure_ascii=False)
+                except Exception:
+                    pass
+                fm_row.updated_at = now_wib
+
             pnl_str = f" ({net_pnl_pct:+.2f}% net)" if net_pnl_pct is not None else ""
             msg = f"[{norm_sym}] Penjualan manual Indodax {mode_msg}: {nominal_label}{pnl_str}."
             db.add(Notification(user_id=user_id, message=msg, type="success"))
@@ -1789,12 +1808,24 @@ def _build_office_snapshot(db, user_id: str) -> dict:
     sell_signals = []
     recommendations = []
     coin_summaries = []
+    held_coins = []
+    maint_map = {}
 
     for state in active_states:
         base_coin = state.symbol.split("/")[0].upper()
         coin_amt = float(live_total_map.get(base_coin, 0.0) or 0.0)
         price = float(state.current_price or 0.0)
         entry = float(state.entry_price or 0.0)
+        maint_info = is_pair_in_maintenance(state.symbol)
+        is_maint = bool(maint_info.get("is_maintenance") or maint_info.get("is_suspended"))
+        maint_map[state.symbol] = is_maint
+        has_holding = (coin_amt * price >= 10000.0) or (entry > 0.0)
+        if coin_amt * price >= 10000.0:
+            held_coins.append(base_coin)
+
+        eff_sig = state.signal or "HOLD"
+        if is_maint or (eff_sig == "SELL" and not has_holding):
+            eff_sig = "HOLD"
 
         pnl_pct = ((price - entry) / entry * 100.0) if (entry > 0 and price > 0) else 0.0
 
@@ -1812,15 +1843,16 @@ def _build_office_snapshot(db, user_id: str) -> dict:
                 if cooldown_mins > 0:
                     cooldown_count += 1
 
-        if state.signal == "BUY":
+        if eff_sig == "BUY":
             buy_signals.append(state.symbol)
-        elif state.signal == "SELL":
+        elif eff_sig == "SELL":
             sell_signals.append(state.symbol)
 
         coin_summaries.append({
             "symbol": state.symbol,
             "price": price,
-            "signal": state.signal or "HOLD",
+            "signal": eff_sig,
+            "is_maintenance": is_maint,
             "pnl_pct": round(pnl_pct, 2),
             "cooldown_mins": cooldown_mins,
             "strategy": state.strategy or "MA Crossover",
@@ -1969,13 +2001,18 @@ def _build_office_snapshot(db, user_id: str) -> dict:
         if m.symbol and m.symbol not in latest_lesson_by_coin:
             latest_lesson_by_coin[m.symbol] = f"[{m.outcome}] {m.lesson}"
 
+    held_coins = sorted(set(held_coins))
+    cycle_sync_dirty = False
     coin_specialists = []
     for idx, state in enumerate(active_states):
         spec_id = coin_specialist_id(state.symbol)
-        base_coin = state.symbol.split("/")[0]
+        base_coin = state.symbol.split("/")[0].upper()
+        coin_amt = float(live_total_map.get(base_coin, 0.0) or 0.0)
         cs_price = float(state.current_price or 0.0)
         cs_entry = float(state.entry_price or 0.0)
         cs_pnl = ((cs_price - cs_entry) / cs_entry * 100.0) if (cs_entry > 0 and cs_price > 0) else 0.0
+        is_maint = bool(maint_map.get(state.symbol, False))
+        has_coin_holding = (coin_amt * cs_price >= 10000.0) or (cs_entry > 0.0)
         st_agg = coin_trade_stats.get(state.symbol, {"count": 0, "wins": 0})
         cs_win_rate = round((st_agg["wins"] / st_agg["count"]) * 100.0, 1) if st_agg["count"] > 0 else 0.0
 
@@ -1988,6 +2025,29 @@ def _build_office_snapshot(db, user_id: str) -> dict:
                     cyc_det = parsed_det
             except Exception:
                 cyc_det = {}
+
+        spec_state = cyc.state if cyc else ("executing" if (state.signal in ("BUY", "SELL")) else "monitoring")
+        spec_action = cyc.action if cyc else (state.signal or "HOLD")
+        spec_headline = cyc.headline if (cyc and cyc.headline) else (
+            f"{state.symbol} Rp {cs_price:,.0f} | Strategi {state.strategy or 'MA Crossover'} | Sinyal {state.signal or 'HOLD'}"
+        )
+
+        if is_maint:
+            spec_state = "alert"
+            spec_action = "HOLD"
+            spec_headline = f"{state.symbol} Rp {cs_price:,.0f} | Maintenance di Indodax — eksekusi ditunda otomatis."
+        elif not has_coin_holding and cyc and (
+            str(cyc.action or "").upper() == "SELL" or "-> SELL" in str(cyc.headline or "")
+        ):
+            spec_state = "monitoring"
+            spec_action = "HOLD"
+            spec_headline = f"{state.symbol} Rp {cs_price:,.0f} | Posisi kosong (terjual) — memantau peluang entry berikutnya."
+            cyc.state = spec_state
+            cyc.action = spec_action
+            cyc.headline = spec_headline
+            cyc.updated_at = get_wib_time()
+            cycle_sync_dirty = True
+
         coin_specialists.append({
             "id": spec_id,
             "symbol": state.symbol,
@@ -1995,13 +2055,12 @@ def _build_office_snapshot(db, user_id: str) -> dict:
             "name": f"Trader {base_coin}",
             "role": f"Coin Execution Specialist ({state.symbol})",
             "slot_index": idx,
-            "state": cyc.state if cyc else ("executing" if (state.signal in ("BUY", "SELL")) else "monitoring"),
-            "action": cyc.action if cyc else (state.signal or "HOLD"),
+            "state": spec_state,
+            "action": spec_action,
+            "is_maintenance": is_maint,
             "confidence": int(cyc.confidence or 0) if cyc else 65,
             "position_size_mult": float(cyc.position_size_mult or 1.0) if cyc else 1.0,
-            "headline": cyc.headline if (cyc and cyc.headline) else (
-                f"{state.symbol} Rp {cs_price:,.0f} | Strategi {state.strategy or 'MA Crossover'} | Sinyal {state.signal or 'HOLD'}"
-            ),
+            "headline": spec_headline,
             "price": cs_price,
             "pnl_pct": round(cs_pnl, 2),
             "strategy": state.strategy or "MA Crossover",
@@ -2104,16 +2163,62 @@ def _build_office_snapshot(db, user_id: str) -> dict:
     fm_cyc = cycle_map.get("fund_manager")
     latest_meeting = None
     ai_war_recs = []
+    fm_det = {}
     if fm_cyc and fm_cyc.details_json:
         try:
-            fm_det = json.loads(fm_cyc.details_json)
-            if isinstance(fm_det, dict):
+            parsed_fm = json.loads(fm_cyc.details_json)
+            if isinstance(parsed_fm, dict):
+                fm_det = parsed_fm
                 if isinstance(fm_det.get("latest_meeting"), dict):
                     latest_meeting = fm_det["latest_meeting"]
                 if isinstance(fm_det.get("war_room_recommendations"), list):
                     ai_war_recs = fm_det["war_room_recommendations"]
         except Exception:
-            pass
+            fm_det = {}
+
+    if fm_cyc:
+        fm_hl_lower = str(fm_cyc.headline or "").lower()
+        meeting_idr = fm_det.get("meeting_idr_free")
+        meeting_held = fm_det.get("meeting_held_coins")
+        latest_trade_row = (
+            db.query(TradeHistory)
+            .filter_by(user_id=user_id)
+            .order_by(TradeHistory.timestamp.desc(), TradeHistory.id.desc())
+            .first()
+        )
+        newer_trade = bool(
+            latest_trade_row
+            and latest_trade_row.timestamp
+            and fm_cyc.updated_at
+            and latest_trade_row.timestamp > fm_cyc.updated_at
+        )
+        fm_is_stale = bool(
+            (meeting_idr is not None and abs(float(live_bal["idr_free"] or 0.0) - float(meeting_idr)) >= 10000.0)
+            or (isinstance(meeting_held, list) and set(meeting_held) != set(held_coins))
+            or ("di bawah minimum order" in fm_hl_lower and float(live_bal["idr_free"] or 0.0) >= 10500.0)
+            or newer_trade
+        )
+        if fm_is_stale:
+            held_label = ", ".join(held_coins) if held_coins else "Tidak ada"
+            live_fm_headline = (
+                f"Saldo Bebas Rp {live_bal['idr_free']:,.0f} | Total Aset Rp {total_asset:,.0f} ({global_pnl_pct:+.2f}%) | "
+                f"Holding Aktif ({len(held_coins)}): {held_label} | Daily PnL {safety['daily_realized_pnl_pct']:+.2f}% — siap evaluasi siklus berikutnya."
+            )
+            agents[0]["headline"] = live_fm_headline
+            agents[0]["action"] = "MONITORING"
+            fm_cyc.headline = live_fm_headline
+            fm_cyc.action = "MONITORING"
+            fm_det["meeting_idr_free"] = round(float(live_bal["idr_free"] or 0.0), 2)
+            fm_det["meeting_held_coins"] = list(held_coins)
+            fm_cyc.details_json = json.dumps(fm_det, ensure_ascii=False)
+            fm_cyc.updated_at = get_wib_time()
+            cycle_sync_dirty = True
+
+    if cycle_sync_dirty:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
     merged_recs = []
     seen_rec_keys = set()

@@ -1052,6 +1052,18 @@ def sync_external_manual_sell_history(
     state.dca_completed_orders = 0
     state.signal = "HOLD"
 
+    try:
+        from database import AgentCycleState, get_wib_time
+        spec_id = f"exec_{symbol.replace('/', '_').replace('-', '_').upper()}"
+        spec_row = db_session.query(AgentCycleState).filter_by(user_id=user_id, agent_id=spec_id).first()
+        if spec_row:
+            spec_row.state = "monitoring"
+            spec_row.action = "HOLD"
+            spec_row.headline = f"{symbol} Rp {exit_price:,.0f} | Posisi terjual manual — memantau peluang entry berikutnya."
+            spec_row.updated_at = get_wib_time()
+    except Exception:
+        pass
+
     return {
         "recorded": True,
         "signal_cleared": True,

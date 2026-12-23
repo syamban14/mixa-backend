@@ -9,7 +9,7 @@ from sqlalchemy.orm import sessionmaker
 import api
 import exchange_handler
 import main
-from database import AgentMemory, AppConfig, Base, BotState, TradeHistory
+from database import AgentCycleState, AgentMemory, AppConfig, Base, BotState, TradeHistory
 
 
 def _make_bearish_df(close_price: float, n: int = 80) -> pd.DataFrame:
@@ -328,6 +328,168 @@ class TestManualSellAndMaintenance(unittest.TestCase):
         self.assertEqual(sells[0].nominal, "Manual Indodax (Rp 40,439)")
         self.assertAlmostEqual(sells[0].pnl_pct, round((40439.0 - 39800.0) / 39800.0 * 100.0, 2), places=2)
         self.assertEqual(eth_state.signal, "HOLD")
+
+    def test_office_snapshot_syncs_stale_specialists_and_fund_manager(self):
+        import json
+        db = self.SessionLocal()
+        db.add(AppConfig(user_id=self.uid, key="INITIAL_BALANCE", value="100618"))
+        db.add(BotState(
+            user_id=self.uid,
+            symbol="DOGE/IDR",
+            is_active=1,
+            signal="SELL",
+            mode="RIIL (UANG ASLI)",
+            strategy="RSI Breakout",
+            current_price=912.0,
+            entry_price=890.0,
+            total_idr_invested=25000.0,
+        ))
+        db.add(BotState(
+            user_id=self.uid,
+            symbol="ETH/IDR",
+            is_active=1,
+            signal="HOLD",
+            mode="RIIL (UANG ASLI)",
+            strategy="MA Crossover",
+            current_price=27_800_000.0,
+            entry_price=0.0,
+            total_idr_invested=0.0,
+        ))
+        db.add(AgentCycleState(
+            user_id=self.uid,
+            agent_id="exec_DOGE_IDR",
+            symbol="DOGE/IDR",
+            role="Coin Execution Specialist (DOGE/IDR)",
+            state="executing",
+            action="SELL",
+            confidence=75,
+            position_size_mult=1.0,
+            headline="DOGE/IDR @ Rp 912 | Strategi RSI Breakout -> SELL",
+        ))
+        db.add(AgentCycleState(
+            user_id=self.uid,
+            agent_id="exec_ETH_IDR",
+            symbol="ETH/IDR",
+            role="Coin Execution Specialist (ETH/IDR)",
+            state="executing",
+            action="SELL",
+            confidence=75,
+            position_size_mult=1.0,
+            headline="ETH/IDR @ Rp 27,800,000 | Strategi MA Crossover -> SELL",
+        ))
+        db.add(AgentCycleState(
+            user_id=self.uid,
+            agent_id="fund_manager",
+            symbol="PORTFOLIO",
+            role="AI Fund Manager",
+            state="briefing",
+            action="MEETING_DONE",
+            confidence=82,
+            position_size_mult=1.0,
+            headline="Saldo IDR 6.574 di bawah minimum order 10.500 mengunci kapasitas slot 0/5.",
+            details_json=json.dumps({"war_room_recommendations": []}),
+        ))
+        db.commit()
+
+        fake_bal = {
+            "idr_free": 47013.0,
+            "idr_used": 0.0,
+            "idr_total": 47013.0,
+            "crypto_value_idr": 27360.0,
+            "total_asset_idr": 74373.0,
+            "source": "indodax_live",
+            "synced_at": None,
+            "error": "",
+            "balances_payload": {
+                "IDR": 47013.0,
+                "DOGE": 30.0,
+                "ETH": 0.0,
+                "_total": {"IDR": 47013.0, "DOGE": 30.0, "ETH": 0.0},
+            },
+        }
+
+        def fake_maint(sym):
+            if sym == "DOGE/IDR":
+                return {"is_maintenance": True, "is_suspended": False}
+            return {"is_maintenance": False, "is_suspended": False}
+
+        with patch.object(api, "_resolve_user_live_balance", return_value=fake_bal), \
+             patch.object(api, "_reconcile_user_states_entry_prices", return_value=[]), \
+             patch.object(api, "is_pair_in_maintenance", side_effect=fake_maint), \
+             patch.object(api, "_fetch_user_open_orders", return_value={"orders": []}), \
+             patch.object(api, "get_btc_regime_status", return_value={"regime": "NEUTRAL"}), \
+             patch.object(api, "get_macro_onchain_snapshot", return_value={}):
+            snap = api._build_office_snapshot(db, self.uid)
+
+        db.close()
+
+        specs = {s["symbol"]: s for s in snap["coin_specialists"]}
+        self.assertEqual(specs["DOGE/IDR"]["action"], "HOLD")
+        self.assertEqual(specs["DOGE/IDR"]["state"], "alert")
+        self.assertIn("maintenance", specs["DOGE/IDR"]["headline"].lower())
+
+        self.assertEqual(specs["ETH/IDR"]["action"], "HOLD")
+        self.assertEqual(specs["ETH/IDR"]["state"], "monitoring")
+        self.assertNotIn("-> SELL", specs["ETH/IDR"]["headline"])
+
+        fm = next(a for a in snap["agents"] if a["id"] == "fund_manager")
+        self.assertEqual(fm["action"], "MONITORING")
+        self.assertIn("47,013", fm["headline"])
+        self.assertIn("DOGE", fm["headline"])
+        self.assertNotIn("6.574", fm["headline"])
+
+    def test_manual_history_endpoint_resets_specialist_cycle_state(self):
+        import json
+        db = self.SessionLocal()
+        db.add(BotState(
+            user_id=self.uid,
+            symbol="ETH/IDR",
+            is_active=1,
+            signal="SELL",
+            mode="RIIL (UANG ASLI)",
+            strategy="MA Crossover",
+            current_price=28_000_000.0,
+            entry_price=27_500_000.0,
+            total_idr_invested=39_800.0,
+        ))
+        db.add(AgentCycleState(
+            user_id=self.uid,
+            agent_id="exec_ETH_IDR",
+            symbol="ETH/IDR",
+            role="Coin Execution Specialist (ETH/IDR)",
+            state="executing",
+            action="SELL",
+            headline="ETH/IDR @ Rp 27,800,000 | Strategi MA Crossover -> SELL",
+        ))
+        db.add(AgentCycleState(
+            user_id=self.uid,
+            agent_id="fund_manager",
+            symbol="PORTFOLIO",
+            role="AI Fund Manager",
+            state="briefing",
+            action="MEETING_DONE",
+            headline="Old meeting",
+            details_json=json.dumps({"meeting_idr_free": 6574.0, "meeting_held_coins": ["DOGE", "ETH"]}),
+        ))
+        db.commit()
+        db.close()
+
+        api.record_manual_trade_history(
+            api.ManualTradeRequest(symbol="ETH/IDR", action="SELL", nominal_idr=40439.0),
+            user_id=self.uid,
+        )
+
+        db = self.SessionLocal()
+        spec = db.query(AgentCycleState).filter_by(user_id=self.uid, agent_id="exec_ETH_IDR").first()
+        fm = db.query(AgentCycleState).filter_by(user_id=self.uid, agent_id="fund_manager").first()
+        fm_det = json.loads(fm.details_json)
+        db.close()
+
+        self.assertEqual(spec.action, "HOLD")
+        self.assertEqual(spec.state, "monitoring")
+        self.assertIn("terjual manual", spec.headline.lower())
+        self.assertNotIn("meeting_idr_free", fm_det)
+        self.assertNotIn("meeting_held_coins", fm_det)
 
 
 if __name__ == "__main__":
