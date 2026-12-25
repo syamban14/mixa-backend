@@ -837,8 +837,8 @@ def record_manual_trade_history(req: ManualTradeRequest, user_id: str = Depends(
     finally:
         db.close()
 
-def _compute_trade_idr_metrics(action: str, price: float, nominal: str, pnl_pct: Optional[float]) -> dict:
-    """Menghitung nilai jual/beli IDR, modal masuk, dan keuntungan/kerugian Rupiah dari baris TradeHistory."""
+def _extract_trade_value_idr(price: float, nominal: str) -> float:
+    """Mengekstrak nilai Rupiah dari string nominal TradeHistory (format Rp, Manual, atau qty koin)."""
     raw_nom = str(nominal or "").strip()
     val_idr = _parse_rupiah_nominal(raw_nom)
     if val_idr <= 0.0 and raw_nom:
@@ -856,10 +856,18 @@ def _compute_trade_idr_metrics(action: str, price: float, nominal: str, pnl_pct:
                         val_idr = qty * float(price)
                 except ValueError:
                     pass
+    return float(val_idr) if val_idr > 0.0 else 0.0
+
+
+def _compute_trade_idr_metrics(action: str, price: float, nominal: str, pnl_pct: Optional[float]) -> dict:
+    """Menghitung nilai jual/beli IDR, harga beli estimasi, modal masuk, dan PnL Rupiah fallback satu baris."""
+    price_f = float(price or 0.0)
+    val_idr = _extract_trade_value_idr(price_f, nominal)
 
     act_u = str(action or "").strip().upper()
     if act_u.startswith("BUY"):
         return {
+            "buy_price": round(price_f, 4) if price_f > 0.0 else None,
             "value_idr": round(val_idr, 2) if val_idr > 0.0 else None,
             "cost_basis_idr": round(val_idr, 2) if val_idr > 0.0 else None,
             "pnl_idr": None,
@@ -872,7 +880,9 @@ def _compute_trade_idr_metrics(action: str, price: float, nominal: str, pnl_pct:
             if denom > 0.01:
                 cost_idr = val_idr / denom
                 pnl_idr = val_idr - cost_idr
+                buy_p = (price_f / denom) if price_f > 0.0 else None
                 return {
+                    "buy_price": round(buy_p, 2) if buy_p is not None else None,
                     "value_idr": round(val_idr, 2),
                     "cost_basis_idr": round(cost_idr, 2),
                     "pnl_idr": round(pnl_idr, 2),
@@ -881,40 +891,176 @@ def _compute_trade_idr_metrics(action: str, price: float, nominal: str, pnl_pct:
             pass
 
     return {
+        "buy_price": None,
         "value_idr": round(val_idr, 2) if val_idr > 0.0 else None,
         "cost_basis_idr": None,
         "pnl_idr": None,
     }
 
 
+def _enrich_trade_history_rows(rows: list) -> list[dict]:
+    """
+    Memasangkan setiap SELL secara kronologis dengan BUY / BUY (DCA ...) sebelumnya per simbol
+    agar Untung/Rugi dihitung dari Harga Beli Aktual dan Modal Beli Aktual.
+    """
+    by_symbol: dict[str, list] = {}
+    for h in rows:
+        sym_key = str(getattr(h, "symbol", "") or "").upper()
+        by_symbol.setdefault(sym_key, []).append(h)
+
+    enriched: list[tuple] = []
+    for sym_key, sym_rows in by_symbol.items():
+        sym_rows_sorted = sorted(
+            sym_rows,
+            key=lambda r: (getattr(r, "timestamp", None) or datetime.min, getattr(r, "id", None) or 0),
+        )
+        open_buys: list[dict] = []
+
+        for h in sym_rows_sorted:
+            act_u = str(getattr(h, "action", "") or "").strip().upper()
+            price_f = float(getattr(h, "price", 0.0) or 0.0)
+            val_idr = _extract_trade_value_idr(price_f, getattr(h, "nominal", ""))
+            ts = getattr(h, "timestamp", None)
+            ts_iso = ts.isoformat() if ts else None
+            row_id = getattr(h, "id", None) or 0
+
+            if act_u.startswith("BUY"):
+                if val_idr > 0.0 and price_f > 0.0:
+                    open_buys.append({
+                        "price": price_f,
+                        "cost_idr": val_idr,
+                        "qty": val_idr / price_f,
+                    })
+                enriched.append((
+                    ts or datetime.min,
+                    row_id,
+                    {
+                        "id": h.id,
+                        "symbol": h.symbol,
+                        "action": h.action,
+                        "price": h.price,
+                        "nominal": h.nominal,
+                        "buy_price": round(price_f, 4) if price_f > 0.0 else None,
+                        "pnl_pct": h.pnl_pct,
+                        "value_idr": round(val_idr, 2) if val_idr > 0.0 else None,
+                        "cost_basis_idr": round(val_idr, 2) if val_idr > 0.0 else None,
+                        "pnl_idr": None,
+                        "pnl_source": "buy_entry",
+                        "timestamp": ts_iso,
+                    },
+                ))
+            elif act_u.startswith("SELL"):
+                if open_buys and val_idr > 0.0:
+                    tot_cost = sum(b["cost_idr"] for b in open_buys)
+                    tot_qty = sum(b["qty"] for b in open_buys)
+                    wac_buy_price = (tot_cost / tot_qty) if tot_qty > 0.0 else 0.0
+
+                    price_ratio = (price_f / wac_buy_price) if (price_f > 0.0 and wac_buy_price > 0.0) else 1.0
+                    idr_ratio = (val_idr / tot_cost) if tot_cost > 0.0 else 1.0
+
+                    if abs(idr_ratio - price_ratio) / max(price_ratio, 0.01) <= 0.25:
+                        matched_buy_price = wac_buy_price
+                        matched_cost = tot_cost
+                    else:
+                        last_b = open_buys[-1]
+                        last_pr = (price_f / last_b["price"]) if (price_f > 0.0 and last_b["price"] > 0.0) else 1.0
+                        last_ir = (val_idr / last_b["cost_idr"]) if last_b["cost_idr"] > 0.0 else 1.0
+                        if abs(last_ir - last_pr) / max(last_pr, 0.01) <= 0.25:
+                            matched_buy_price = last_b["price"]
+                            matched_cost = last_b["cost_idr"]
+                        else:
+                            matched_buy_price = wac_buy_price
+                            matched_cost = (
+                                (val_idr * (matched_buy_price / price_f))
+                                if (price_f > 0.0 and matched_buy_price > 0.0)
+                                else tot_cost
+                            )
+
+                    pnl_idr = val_idr - matched_cost
+                    actual_pnl_pct = round((pnl_idr / matched_cost) * 100.0, 2) if matched_cost > 0.0 else h.pnl_pct
+                    open_buys.clear()
+                    enriched.append((
+                        ts or datetime.min,
+                        row_id,
+                        {
+                            "id": h.id,
+                            "symbol": h.symbol,
+                            "action": h.action,
+                            "price": h.price,
+                            "nominal": h.nominal,
+                            "buy_price": round(matched_buy_price, 4) if matched_buy_price > 0.0 else None,
+                            "pnl_pct": actual_pnl_pct,
+                            "value_idr": round(val_idr, 2),
+                            "cost_basis_idr": round(matched_cost, 2),
+                            "pnl_idr": round(pnl_idr, 2),
+                            "pnl_source": "matched_buy",
+                            "timestamp": ts_iso,
+                        },
+                    ))
+                else:
+                    metrics = _compute_trade_idr_metrics(h.action, h.price, h.nominal, h.pnl_pct)
+                    open_buys.clear()
+                    enriched.append((
+                        ts or datetime.min,
+                        row_id,
+                        {
+                            "id": h.id,
+                            "symbol": h.symbol,
+                            "action": h.action,
+                            "price": h.price,
+                            "nominal": h.nominal,
+                            "buy_price": metrics["buy_price"],
+                            "pnl_pct": h.pnl_pct,
+                            "value_idr": metrics["value_idr"],
+                            "cost_basis_idr": metrics["cost_basis_idr"],
+                            "pnl_idr": metrics["pnl_idr"],
+                            "pnl_source": "recorded_pnl_pct",
+                            "timestamp": ts_iso,
+                        },
+                    ))
+            else:
+                metrics = _compute_trade_idr_metrics(h.action, h.price, h.nominal, h.pnl_pct)
+                enriched.append((
+                    ts or datetime.min,
+                    row_id,
+                    {
+                        "id": h.id,
+                        "symbol": h.symbol,
+                        "action": h.action,
+                        "price": h.price,
+                        "nominal": h.nominal,
+                        "buy_price": metrics["buy_price"],
+                        "pnl_pct": h.pnl_pct,
+                        "value_idr": metrics["value_idr"],
+                        "cost_basis_idr": metrics["cost_basis_idr"],
+                        "pnl_idr": metrics["pnl_idr"],
+                        "pnl_source": "recorded_pnl_pct",
+                        "timestamp": ts_iso,
+                    },
+                ))
+
+    enriched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in enriched]
+
+
 @app.get("/api/history/{symbol_path:path}")
 def get_trade_history(symbol_path: str, user_id: str = Depends(verify_token)):
     db = Session()
     try:
-        history = db.query(TradeHistory).filter_by(user_id=user_id, symbol=symbol_path).order_by(TradeHistory.timestamp.desc()).all()
-        result = []
-        for h in history:
-            metrics = _compute_trade_idr_metrics(h.action, h.price, h.nominal, h.pnl_pct)
-            result.append({
-                "id": h.id,
-                "symbol": h.symbol,
-                "action": h.action,
-                "price": h.price,
-                "nominal": h.nominal,
-                "pnl_pct": h.pnl_pct,
-                "value_idr": metrics["value_idr"],
-                "cost_basis_idr": metrics["cost_basis_idr"],
-                "pnl_idr": metrics["pnl_idr"],
-                "timestamp": h.timestamp.isoformat() if h.timestamp else None
-            })
-        return result
+        history = (
+            db.query(TradeHistory)
+            .filter_by(user_id=user_id, symbol=symbol_path)
+            .order_by(TradeHistory.timestamp.asc(), TradeHistory.id.asc())
+            .all()
+        )
+        return _enrich_trade_history_rows(history)
     finally:
         db.close()
 
 
 @app.get("/api/history-summary")
 def get_trade_history_summary(symbol: Optional[str] = Query(default=None), user_id: str = Depends(verify_token)):
-    """Ringkasan profit/rugi terealisasi dalam Rupiah (hari ini, per koin, total portofolio, & 7 hari terakhir)."""
+    """Ringkasan profit/rugi terealisasi dalam Rupiah berbasis Harga Beli Aktual (hari ini, per koin, total, & 7 hari)."""
     from database import get_wib_time
 
     norm_sym = _normalize_office_symbol(symbol) if symbol else None
@@ -924,12 +1070,14 @@ def get_trade_history_summary(symbol: Optional[str] = Query(default=None), user_
 
     db = Session()
     try:
-        sells = (
+        all_rows = (
             db.query(TradeHistory)
-            .filter_by(user_id=user_id, action="SELL")
-            .order_by(TradeHistory.timestamp.desc(), TradeHistory.id.desc())
+            .filter_by(user_id=user_id)
+            .order_by(TradeHistory.timestamp.asc(), TradeHistory.id.asc())
             .all()
         )
+        enriched_rows = _enrich_trade_history_rows(all_rows)
+        sells = [r for r in enriched_rows if str(r.get("action") or "").strip().upper().startswith("SELL")]
 
         today_pnl_idr = 0.0
         today_trades = 0
@@ -944,12 +1092,14 @@ def get_trade_history_summary(symbol: Optional[str] = Query(default=None), user_
         coin_total_trades = 0
         daily_map = {}
 
-        for h in sells:
-            metrics = _compute_trade_idr_metrics(h.action, h.price, h.nominal, h.pnl_pct)
-            pnl_idr = float(metrics["pnl_idr"]) if metrics["pnl_idr"] is not None else 0.0
-            is_win = (h.pnl_pct is not None and float(h.pnl_pct) > 0.0) or (metrics["pnl_idr"] is not None and pnl_idr > 0.0)
-            is_loss = (h.pnl_pct is not None and float(h.pnl_pct) < 0.0) or (metrics["pnl_idr"] is not None and pnl_idr < 0.0)
-            day_key = h.timestamp.strftime("%Y-%m-%d") if h.timestamp else "unknown"
+        for r in sells:
+            raw_pnl_idr = r.get("pnl_idr")
+            raw_pnl_pct = r.get("pnl_pct")
+            pnl_idr = float(raw_pnl_idr) if raw_pnl_idr is not None else 0.0
+            is_win = (raw_pnl_idr is not None and pnl_idr > 0.0) or (raw_pnl_idr is None and raw_pnl_pct is not None and float(raw_pnl_pct) > 0.0)
+            is_loss = (raw_pnl_idr is not None and pnl_idr < 0.0) or (raw_pnl_idr is None and raw_pnl_pct is not None and float(raw_pnl_pct) < 0.0)
+            ts_str = str(r.get("timestamp") or "")
+            day_key = ts_str[:10] if len(ts_str) >= 10 else "unknown"
 
             total_pnl_idr += pnl_idr
             total_trades += 1
@@ -966,7 +1116,7 @@ def get_trade_history_summary(symbol: Optional[str] = Query(default=None), user_
                 elif is_loss:
                     today_losses += 1
 
-            if norm_sym and str(h.symbol or "").upper() == norm_sym:
+            if norm_sym and str(r.get("symbol") or "").upper() == norm_sym:
                 coin_total_pnl_idr += pnl_idr
                 coin_total_trades += 1
                 if day_key == today_date:
@@ -1026,6 +1176,8 @@ class ConfigUpdate(BaseModel):
     ai_autonomous_enabled: Optional[bool] = None
     ai_portfolio_manager_enabled: Optional[bool] = None
     daily_max_loss_pct: Optional[float] = None
+    daily_profit_target_pct: Optional[float] = None
+    daily_profit_lock_enabled: Optional[bool] = None
     ai_min_confidence: Optional[int] = None
     initial_balance: Optional[float] = None
     telegram_token: Optional[str] = None
@@ -1049,6 +1201,8 @@ def get_config(user_id: str = Depends(verify_token)):
             "ai_autonomous_enabled": True,
             "ai_portfolio_manager_enabled": True,
             "daily_max_loss_pct": 3.0,
+            "daily_profit_target_pct": 1.5,
+            "daily_profit_lock_enabled": True,
             "ai_min_confidence": 60,
             "has_server_default_ai_key": bool(os.getenv("GEMINI_API_KEY", "")),
             "initial_balance": 0.0,
@@ -1067,6 +1221,8 @@ def get_config(user_id: str = Depends(verify_token)):
             elif c.key == "AI_AUTONOMOUS_ENABLED": result["ai_autonomous_enabled"] = (c.value or "True").strip().lower() in ("true", "1", "yes", "t")
             elif c.key == "AI_PORTFOLIO_MANAGER_ENABLED": result["ai_portfolio_manager_enabled"] = (c.value or "True").strip().lower() in ("true", "1", "yes", "t")
             elif c.key == "DAILY_MAX_LOSS_PCT": result["daily_max_loss_pct"] = float(c.value) if c.value else 3.0
+            elif c.key == "DAILY_PROFIT_TARGET_PCT": result["daily_profit_target_pct"] = float(c.value) if c.value not in (None, "") else 1.5
+            elif c.key == "DAILY_PROFIT_LOCK_ENABLED": result["daily_profit_lock_enabled"] = (c.value or "True").strip().lower() in ("true", "1", "yes", "t")
             elif c.key == "AI_MIN_CONFIDENCE": result["ai_min_confidence"] = int(float(c.value)) if c.value else 60
             elif c.key == "INITIAL_BALANCE": result["initial_balance"] = float(c.value) if c.value else 0.0
             elif c.key == "TELEGRAM_BOT_TOKEN" and user_id == "admin@mixa.ai": result["telegram_token"] = c.value
@@ -1097,6 +1253,10 @@ def update_config(data: ConfigUpdate, user_id: str = Depends(verify_token)):
     if data.daily_max_loss_pct is not None:
         norm_daily_loss = round(max(0.5, min(25.0, float(data.daily_max_loss_pct))), 2)
 
+    norm_daily_profit_target = None
+    if data.daily_profit_target_pct is not None:
+        norm_daily_profit_target = round(max(0.0, min(25.0, float(data.daily_profit_target_pct))), 2)
+
     norm_min_conf = None
     if data.ai_min_confidence is not None:
         norm_min_conf = max(30, min(95, int(data.ai_min_confidence)))
@@ -1122,6 +1282,10 @@ def update_config(data: ConfigUpdate, user_id: str = Depends(verify_token)):
             update_or_create("AI_PORTFOLIO_MANAGER_ENABLED", str(data.ai_portfolio_manager_enabled))
         if norm_daily_loss is not None:
             update_or_create("DAILY_MAX_LOSS_PCT", str(norm_daily_loss))
+        if norm_daily_profit_target is not None:
+            update_or_create("DAILY_PROFIT_TARGET_PCT", str(norm_daily_profit_target))
+        if data.daily_profit_lock_enabled is not None:
+            update_or_create("DAILY_PROFIT_LOCK_ENABLED", str(data.daily_profit_lock_enabled))
         if norm_min_conf is not None:
             update_or_create("AI_MIN_CONFIDENCE", str(norm_min_conf))
         update_or_create("INITIAL_BALANCE", data.initial_balance)
@@ -2283,7 +2447,7 @@ def _build_office_snapshot(db, user_id: str) -> dict:
             "role": "Whale Radar & Drawdown Guard",
             "state": "alert" if (safety["circuit_breaker_triggered"] or cooldown_count > 0 or global_pnl_pct <= -1.5) else "monitoring",
             "coin_symbol": latest_coin,
-            "headline": f"Cooldown: {cooldown_count} koin | Batas Rugi Harian -{autonomy_cfg['daily_max_loss_pct']:.1f}% | Whale Radar: {sum(1 for s in active_states if s.use_whale_radar)}/{len(active_states)}",
+            "headline": f"Cooldown: {cooldown_count} koin | Batas Rugi -{autonomy_cfg['daily_max_loss_pct']:.1f}% | Target Profit +{autonomy_cfg['daily_profit_target_pct']:.1f}%{' (LOCKED)' if safety['daily_profit_locked'] else ''} | Whale Radar: {sum(1 for s in active_states if s.use_whale_radar)}/{len(active_states)}",
         }),
         merge_agent({
             "id": "news_scout",
@@ -2454,6 +2618,9 @@ def _build_office_snapshot(db, user_id: str) -> dict:
             "ai_portfolio_manager_enabled": autonomy_cfg["ai_portfolio_manager_enabled"],
             "daily_realized_pnl_pct": safety["daily_realized_pnl_pct"],
             "daily_max_loss_pct": autonomy_cfg["daily_max_loss_pct"],
+            "daily_profit_target_pct": autonomy_cfg["daily_profit_target_pct"],
+            "daily_profit_lock_enabled": autonomy_cfg["daily_profit_lock_enabled"],
+            "daily_profit_locked": safety["daily_profit_locked"],
             "ai_min_confidence": autonomy_cfg["ai_min_confidence"],
             "circuit_breaker_triggered": safety["circuit_breaker_triggered"],
             "open_positions_count": safety["open_positions_count"],

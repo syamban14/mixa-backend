@@ -28,6 +28,7 @@ from notifier import TelegramNotifier
 from mixa_ai import MixaAI, load_user_ai_config
 from agent_brain import (
     INDODAX_MIN_ORDER_IDR,
+    build_db_learning_context,
     compute_coin_capital_bounds,
     coin_specialist_id,
     load_user_autonomy_config,
@@ -806,7 +807,18 @@ def process_coin_for_user(user_id, symbol_indodax):
                 if highest_price > 0 and entry_price > 0:
                     peak_pnl_pct = ((highest_price - entry_price) / entry_price) * 100
                     if peak_pnl_pct >= TRAILING_ACTIVATION_PCT:
-                        if ((highest_price - current_price_idr) / highest_price) * 100 >= (state.trailing_stop_pct or 2.0):
+                        eff_ts_pct = float(state.trailing_stop_pct or 2.0)
+                        profit_target = max(0.0, float(autonomy_cfg.get("daily_profit_target_pct", 1.5) or 0.0))
+                        if autonomy_cfg.get("daily_profit_lock_enabled", True) and profit_target > 0.0:
+                            try:
+                                daily_realized = float(
+                                    build_db_learning_context(db_session, user_id, symbol_indodax)["daily_realized_pnl_pct"]
+                                )
+                                if daily_realized >= profit_target:
+                                    eff_ts_pct = min(eff_ts_pct, 1.0)
+                            except Exception:
+                                pass
+                        if ((highest_price - current_price_idr) / highest_price) * 100 >= eff_ts_pct:
                             signal = "SELL"
                             is_hard_risk_exit = True
             

@@ -75,6 +75,16 @@ def load_user_autonomy_config(db_session, user_id: str) -> dict:
         daily_max_loss = 3.0
     daily_max_loss = max(0.5, min(25.0, daily_max_loss))
 
+    raw_profit_target = kv.get("DAILY_PROFIT_TARGET_PCT", "")
+    try:
+        daily_profit_target = float(raw_profit_target) if raw_profit_target != "" else 1.5
+    except (TypeError, ValueError):
+        daily_profit_target = 1.5
+    daily_profit_target = max(0.0, min(25.0, daily_profit_target))
+
+    raw_profit_lock = kv.get("DAILY_PROFIT_LOCK_ENABLED", "True").lower()
+    daily_profit_lock_enabled = raw_profit_lock in ("true", "1", "yes", "t")
+
     try:
         ai_min_conf = int(float(kv.get("AI_MIN_CONFIDENCE", "60") or 60))
     except (TypeError, ValueError):
@@ -85,6 +95,8 @@ def load_user_autonomy_config(db_session, user_id: str) -> dict:
         "ai_autonomous_enabled": ai_autonomous_enabled,
         "ai_portfolio_manager_enabled": ai_portfolio_manager_enabled,
         "daily_max_loss_pct": daily_max_loss,
+        "daily_profit_target_pct": daily_profit_target,
+        "daily_profit_lock_enabled": daily_profit_lock_enabled,
         "ai_min_confidence": ai_min_conf,
     }
 
@@ -349,15 +361,19 @@ def check_hard_safety_rails(
     """
     Pagar pengaman keras yang TIDAK BISA dilanggar AI Fund Manager:
     1) Daily Max Loss Circuit Breaker
-    2) Batas Maksimal Posisi Terbuka Bersamaan
-    3) BTC Regime Filter (tahan entry altcoin baru saat BTC/IDR dump tajam)
+    2) Daily Profit Lock (tahan BUY baru saat target profit harian sudah tercapai)
+    3) Batas Maksimal Posisi Terbuka Bersamaan
+    4) BTC Regime Filter (tahan entry altcoin baru saat BTC/IDR dump tajam)
     """
     ctx = learning_ctx or build_db_learning_context(db_session, user_id, symbol)
     daily_pnl = float(ctx["daily_realized_pnl_pct"])
     open_cnt = int(ctx["open_positions_count"])
     daily_limit = abs(float(autonomy_cfg.get("daily_max_loss_pct", 3.0)))
+    daily_profit_target = max(0.0, float(autonomy_cfg.get("daily_profit_target_pct", 1.5) or 0.0))
+    daily_profit_lock_enabled = bool(autonomy_cfg.get("daily_profit_lock_enabled", True))
 
     circuit_breaker_triggered = daily_pnl <= -daily_limit
+    daily_profit_locked = bool(daily_profit_lock_enabled and daily_profit_target > 0.0 and daily_pnl >= daily_profit_target)
     exposure_cap_hit = open_cnt >= max(1, int(max_open_positions or 5))
     btc_regime_blocked = bool(
         isinstance(btc_regime, dict)
@@ -368,6 +384,11 @@ def check_hard_safety_rails(
     reasons = []
     if circuit_breaker_triggered:
         reasons.append(f"Circuit Breaker Aktif: Rugi harian ({daily_pnl:+.2f}%) melewati batas -{daily_limit:.2f}%.")
+    if daily_profit_locked:
+        reasons.append(
+            f"Daily Profit Lock Aktif: Profit harian ({daily_pnl:+.2f}%) mencapai target +{daily_profit_target:.2f}%. "
+            f"Entry BUY baru ditahan hingga 00:00 WIB agar profit aman."
+        )
     if exposure_cap_hit:
         reasons.append(f"Batas Eksposur Aktif: Sudah ada {open_cnt}/{max_open_positions} posisi terbuka.")
     if btc_regime_blocked:
@@ -376,11 +397,14 @@ def check_hard_safety_rails(
         )
 
     return {
-        "allow_buy": not (circuit_breaker_triggered or exposure_cap_hit or btc_regime_blocked),
+        "allow_buy": not (circuit_breaker_triggered or daily_profit_locked or exposure_cap_hit or btc_regime_blocked),
         "reason": " ".join(reasons) if reasons else "Pagar pengaman aman.",
         "daily_realized_pnl_pct": daily_pnl,
         "open_positions_count": open_cnt,
         "circuit_breaker_triggered": circuit_breaker_triggered,
+        "daily_profit_locked": daily_profit_locked,
+        "daily_profit_target_pct": daily_profit_target,
+        "daily_profit_lock_enabled": daily_profit_lock_enabled,
         "exposure_cap_hit": exposure_cap_hit,
         "btc_regime_blocked": btc_regime_blocked,
         "btc_regime": btc_regime,
@@ -539,6 +563,10 @@ def evaluate_coin_committee_ai(
 
     learning_ctx = build_db_learning_context(db_session, user_id, symbol)
     min_conf = int(autonomy_cfg.get("ai_min_confidence", 60))
+    profit_target = max(0.0, float(autonomy_cfg.get("daily_profit_target_pct", 1.5) or 0.0))
+    profit_lock_on = bool(autonomy_cfg.get("daily_profit_lock_enabled", True))
+    daily_pnl_now = float(learning_ctx["daily_realized_pnl_pct"])
+    profit_locked_now = bool(profit_lock_on and profit_target > 0.0 and daily_pnl_now >= profit_target)
 
     default_target_buy = _clamp_target_buy_price(current_price * 0.998, current_price)
     fallback = {
@@ -624,6 +652,7 @@ KONDISI PASAR {symbol}:
 - Status Posisi: {f"MEMEGANG ASET (Entry Rp {entry_price:,.0f}, PnL Kotor {unrealized_pnl:+.2f}%, Est. Net PnL {est_net_pnl_pct:+.2f}% setelah fee ~0.55%, Peak PnL {peak_pnl_pct:+.2f}%, Pullback dari Puncak {pullback_from_peak_pct:.2f}%)" if has_pos else "TIDAK MEMEGANG ASET (Siap Entry jika konfluensi kuat)"}
 - Rasio Orderbook Jual/Beli (Whale Radar): {whale_ratio:.2f}x (>=3.0 berarti tembok jual berat)
 - Sentimen News Scout AI: {news_info.get('sentiment')} (skor {news_info.get('score')}) - {news_info.get('headline')}{btc_regime_line}
+- Target Profit Harian: {f"+{profit_target:.2f}%" if profit_target > 0 else "Nonaktif"} | Realisasi Hari Ini: {daily_pnl_now:+.2f}% ({"TARGET TERCAPAI - Daily Profit Lock aktif, fokus amankan profit posisi terbuka" if profit_locked_now else "Belum tercapai - prioritaskan setup intraday bersih net-of-fee"})
 
 {onchain_block}
 
