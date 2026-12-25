@@ -52,7 +52,7 @@ mixa = None
 notifier = None
 scraper = None
 COOLDOWN_HOURS = 2.0
-TRAILING_ACTIVATION_PCT = 1.5
+TRAILING_ACTIVATION_PCT = 1.3
 DRY_RUN = True
 status_mode = "SIMULASI (DRY RUN)"
 
@@ -278,6 +278,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                         new_tp = state.take_profit_pct
                         new_sl = state.stop_loss_pct
                         new_ts = getattr(state, 'use_trailing_stop', 0)
+                        new_ts_pct = float(getattr(state, 'trailing_stop_pct', 1.3) or 1.3)
                         new_droi = getattr(state, 'use_dynamic_roi', 0)
                         new_wr = getattr(state, 'use_whale_radar', 0)
                         new_tb = getattr(state, 'use_trailing_buy', 0)
@@ -286,16 +287,16 @@ def process_coin_for_user(user_id, symbol_indodax):
                         
                         if price < sma_200:
                             proposed_regime = "BEAR"
-                            new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "RSI Breakout", 0, 3.0, 3.0, 1, 0, 1, 0
-                            note = "BEAR MARKET: Beralih ke RSI Breakout & Menyesuaikan semua Manajemen Risiko (Defensif)."
+                            new_strategy, new_dca, new_tp, new_sl, new_ts, new_ts_pct, new_droi, new_wr, new_tb = "RSI Breakout", 0, 2.2, 2.5, 1, 1.2, 0, 1, 0
+                            note = "BEAR MARKET: Beralih ke RSI Breakout Intraday (TP 2.2%, SL 2.5%, TS 1.2%)."
                         elif atr_pct < 1.0:
                             proposed_regime = "SIDEWAYS"
-                            new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "Bollinger Bands", 1, 2.5, 2.5, 0, 1, 0, 1
-                            note = f"SIDEWAYS: Volatilitas ({atr_pct:.2f}%) rendah. Beralih ke Bollinger Bands (Scalping Net-Fee)."
+                            new_strategy, new_dca, new_tp, new_sl, new_ts, new_ts_pct, new_droi, new_wr, new_tb = "Bollinger Bands", 1, 2.0, 2.0, 1, 1.2, 1, 0, 1
+                            note = f"SIDEWAYS: Volatilitas ({atr_pct:.2f}%) rendah. Beralih ke Bollinger Bands (Intraday TP 2.0%, TS 1.2%)."
                         elif price > sma_50:
                             proposed_regime = "BULL"
-                            new_strategy, new_dca, new_tp, new_sl, new_ts, new_droi, new_wr, new_tb = "MA Crossover", 1, 10.0, 5.0, 1, 1, 1, 1
-                            note = "BULL MARKET: Beralih ke MA Crossover & Menyesuaikan Manajemen Risiko (Agresif)."
+                            new_strategy, new_dca, new_tp, new_sl, new_ts, new_ts_pct, new_droi, new_wr, new_tb = "MA Crossover", 1, 3.0, 3.0, 1, 1.5, 1, 1, 1
+                            note = "BULL MARKET: Beralih ke MA Crossover Intraday (TP 3.0%, SL 3.0%, TS 1.5%)."
 
                         if note and autonomy_cfg["ai_autonomous_enabled"]:
                             q_res = evaluate_quant_researcher_ai(
@@ -324,6 +325,7 @@ def process_coin_for_user(user_id, symbol_indodax):
                             state.take_profit_pct = new_tp
                             state.stop_loss_pct = new_sl
                             state.use_trailing_stop = new_ts
+                            state.trailing_stop_pct = new_ts_pct
                             state.use_dynamic_roi = new_droi
                             state.use_whale_radar = new_wr
                             state.use_trailing_buy = new_tb

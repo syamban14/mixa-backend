@@ -5,6 +5,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -836,6 +837,56 @@ def record_manual_trade_history(req: ManualTradeRequest, user_id: str = Depends(
     finally:
         db.close()
 
+def _compute_trade_idr_metrics(action: str, price: float, nominal: str, pnl_pct: Optional[float]) -> dict:
+    """Menghitung nilai jual/beli IDR, modal masuk, dan keuntungan/kerugian Rupiah dari baris TradeHistory."""
+    raw_nom = str(nominal or "").strip()
+    val_idr = _parse_rupiah_nominal(raw_nom)
+    if val_idr <= 0.0 and raw_nom:
+        rp_match = re.search(r"(?i)(?:rp\.?\s*)([0-9][0-9.,]*)", raw_nom)
+        if not rp_match:
+            rp_match = re.search(r"(?i)([0-9][0-9.,]*)\s*idr\b", raw_nom)
+        if rp_match:
+            val_idr = _parse_rupiah_nominal(f"Rp {rp_match.group(1)}")
+        elif not re.search(r"(?i)\b(?:rp|idr|manual)\b", raw_nom) and float(price or 0.0) > 0.0:
+            m = re.search(r"([0-9]+(?:\.[0-9]+)?)", raw_nom.replace(",", ""))
+            if m:
+                try:
+                    qty = float(m.group(1))
+                    if qty > 0.0:
+                        val_idr = qty * float(price)
+                except ValueError:
+                    pass
+
+    act_u = str(action or "").strip().upper()
+    if act_u.startswith("BUY"):
+        return {
+            "value_idr": round(val_idr, 2) if val_idr > 0.0 else None,
+            "cost_basis_idr": round(val_idr, 2) if val_idr > 0.0 else None,
+            "pnl_idr": None,
+        }
+
+    if val_idr > 0.0 and pnl_pct is not None:
+        try:
+            pct_f = float(pnl_pct)
+            denom = 1.0 + (pct_f / 100.0)
+            if denom > 0.01:
+                cost_idr = val_idr / denom
+                pnl_idr = val_idr - cost_idr
+                return {
+                    "value_idr": round(val_idr, 2),
+                    "cost_basis_idr": round(cost_idr, 2),
+                    "pnl_idr": round(pnl_idr, 2),
+                }
+        except (TypeError, ValueError):
+            pass
+
+    return {
+        "value_idr": round(val_idr, 2) if val_idr > 0.0 else None,
+        "cost_basis_idr": None,
+        "pnl_idr": None,
+    }
+
+
 @app.get("/api/history/{symbol_path:path}")
 def get_trade_history(symbol_path: str, user_id: str = Depends(verify_token)):
     db = Session()
@@ -843,6 +894,7 @@ def get_trade_history(symbol_path: str, user_id: str = Depends(verify_token)):
         history = db.query(TradeHistory).filter_by(user_id=user_id, symbol=symbol_path).order_by(TradeHistory.timestamp.desc()).all()
         result = []
         for h in history:
+            metrics = _compute_trade_idr_metrics(h.action, h.price, h.nominal, h.pnl_pct)
             result.append({
                 "id": h.id,
                 "symbol": h.symbol,
@@ -850,9 +902,108 @@ def get_trade_history(symbol_path: str, user_id: str = Depends(verify_token)):
                 "price": h.price,
                 "nominal": h.nominal,
                 "pnl_pct": h.pnl_pct,
+                "value_idr": metrics["value_idr"],
+                "cost_basis_idr": metrics["cost_basis_idr"],
+                "pnl_idr": metrics["pnl_idr"],
                 "timestamp": h.timestamp.isoformat() if h.timestamp else None
             })
         return result
+    finally:
+        db.close()
+
+
+@app.get("/api/history-summary")
+def get_trade_history_summary(symbol: Optional[str] = Query(default=None), user_id: str = Depends(verify_token)):
+    """Ringkasan profit/rugi terealisasi dalam Rupiah (hari ini, per koin, total portofolio, & 7 hari terakhir)."""
+    from database import get_wib_time
+
+    norm_sym = _normalize_office_symbol(symbol) if symbol else None
+    if norm_sym == "PORTFOLIO":
+        norm_sym = None
+    today_date = get_wib_time().strftime("%Y-%m-%d")
+
+    db = Session()
+    try:
+        sells = (
+            db.query(TradeHistory)
+            .filter_by(user_id=user_id, action="SELL")
+            .order_by(TradeHistory.timestamp.desc(), TradeHistory.id.desc())
+            .all()
+        )
+
+        today_pnl_idr = 0.0
+        today_trades = 0
+        today_wins = 0
+        today_losses = 0
+        total_pnl_idr = 0.0
+        total_trades = 0
+        total_wins = 0
+        total_losses = 0
+        coin_today_pnl_idr = 0.0
+        coin_total_pnl_idr = 0.0
+        coin_total_trades = 0
+        daily_map = {}
+
+        for h in sells:
+            metrics = _compute_trade_idr_metrics(h.action, h.price, h.nominal, h.pnl_pct)
+            pnl_idr = float(metrics["pnl_idr"]) if metrics["pnl_idr"] is not None else 0.0
+            is_win = (h.pnl_pct is not None and float(h.pnl_pct) > 0.0) or (metrics["pnl_idr"] is not None and pnl_idr > 0.0)
+            is_loss = (h.pnl_pct is not None and float(h.pnl_pct) < 0.0) or (metrics["pnl_idr"] is not None and pnl_idr < 0.0)
+            day_key = h.timestamp.strftime("%Y-%m-%d") if h.timestamp else "unknown"
+
+            total_pnl_idr += pnl_idr
+            total_trades += 1
+            if is_win:
+                total_wins += 1
+            elif is_loss:
+                total_losses += 1
+
+            if day_key == today_date:
+                today_pnl_idr += pnl_idr
+                today_trades += 1
+                if is_win:
+                    today_wins += 1
+                elif is_loss:
+                    today_losses += 1
+
+            if norm_sym and str(h.symbol or "").upper() == norm_sym:
+                coin_total_pnl_idr += pnl_idr
+                coin_total_trades += 1
+                if day_key == today_date:
+                    coin_today_pnl_idr += pnl_idr
+
+            if day_key != "unknown":
+                bucket = daily_map.setdefault(day_key, {"date": day_key, "pnl_idr": 0.0, "trades": 0, "wins": 0, "losses": 0})
+                bucket["pnl_idr"] += pnl_idr
+                bucket["trades"] += 1
+                if is_win:
+                    bucket["wins"] += 1
+                elif is_loss:
+                    bucket["losses"] += 1
+
+        daily_breakdown = [
+            {**v, "pnl_idr": round(v["pnl_idr"], 2)}
+            for _, v in sorted(daily_map.items(), key=lambda kv: kv[0], reverse=True)[:7]
+        ]
+        win_rate_pct = round((total_wins / total_trades) * 100.0, 1) if total_trades > 0 else 0.0
+
+        return {
+            "today_date": today_date,
+            "today_pnl_idr": round(today_pnl_idr, 2),
+            "today_trades": today_trades,
+            "today_wins": today_wins,
+            "today_losses": today_losses,
+            "total_pnl_idr": round(total_pnl_idr, 2),
+            "total_trades": total_trades,
+            "total_wins": total_wins,
+            "total_losses": total_losses,
+            "win_rate_pct": win_rate_pct,
+            "symbol": norm_sym,
+            "coin_today_pnl_idr": round(coin_today_pnl_idr, 2),
+            "coin_total_pnl_idr": round(coin_total_pnl_idr, 2),
+            "coin_total_trades": coin_total_trades,
+            "daily_breakdown": daily_breakdown,
+        }
     finally:
         db.close()
 
@@ -2508,9 +2659,9 @@ def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(v
                 if params.get("strategy") in VALID_STRATEGIES:
                     state.strategy = params["strategy"]
                 if "take_profit_pct" in params:
-                    state.take_profit_pct = max(2.5, min(15.0, float(params["take_profit_pct"])))
+                    state.take_profit_pct = max(1.8, min(8.0, float(params["take_profit_pct"])))
                 if "stop_loss_pct" in params:
-                    state.stop_loss_pct = max(2.0, min(8.0, float(params["stop_loss_pct"])))
+                    state.stop_loss_pct = max(1.8, min(6.0, float(params["stop_loss_pct"])))
                 if "buy_amount" in params:
                     state.buy_amount = max(10500.0, float(params["buy_amount"]))
                 applied_message = f"Koin {norm_symbol} ditambahkan/diaktifkan dengan strategi {state.strategy}."
@@ -2549,9 +2700,9 @@ def resolve_office_decision(req: OfficeDecisionRequest, user_id: str = Depends(v
                         if params.get("strategy") in VALID_STRATEGIES:
                             state.strategy = params["strategy"]
                         if "take_profit_pct" in params:
-                            state.take_profit_pct = max(2.5, min(15.0, float(params["take_profit_pct"])))
+                            state.take_profit_pct = max(1.8, min(8.0, float(params["take_profit_pct"])))
                         if "stop_loss_pct" in params:
-                            state.stop_loss_pct = max(2.0, min(8.0, float(params["stop_loss_pct"])))
+                            state.stop_loss_pct = max(1.8, min(6.0, float(params["stop_loss_pct"])))
                         if "buy_amount" in params:
                             state.buy_amount = max(15000.0, float(params["buy_amount"]))
                         if "use_dca" in params:

@@ -903,8 +903,8 @@ DATA REGIME (4H):
 
 ATURAN:
 - Pilih strategy dari daftar persis ini: MA Crossover, RSI Breakout, Bollinger Bands, Grid Trading, Gemini AI.
-- tp_pct harus >= 2.5 dan <= 15.0 (harus melampaui biaya fee Indodax).
-- sl_pct harus >= 2.0 dan <= 8.0.
+- tp_pct harus >= 1.8 dan <= 6.0 (target intraday realistis 2.0-3.0% agar melampaui biaya fee Indodax).
+- sl_pct harus >= 1.8 dan <= 6.0.
 
 BALAS HANYA JSON VALID TANPA MARKDOWN:
 {{
@@ -927,8 +927,8 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
         if chosen_strat not in VALID_STRATEGIES:
             chosen_strat = proposed_strategy
 
-        tp_val = round(max(2.5, min(15.0, float(parsed.get("tp_pct", proposed_tp)))), 2)
-        sl_val = round(max(2.0, min(8.0, float(parsed.get("sl_pct", proposed_sl)))), 2)
+        tp_val = round(max(1.8, min(6.0, float(parsed.get("tp_pct", proposed_tp)))), 2)
+        sl_val = round(max(1.8, min(6.0, float(parsed.get("sl_pct", proposed_sl)))), 2)
         note_val = str(parsed.get("note") or fallback["note"]).strip()
 
         upsert_agent_state(
@@ -1370,6 +1370,7 @@ ATURAN WAJIB:
    - Jika Kapasitas Slot Modal == 1 (saldo kecil), alokasikan hingga Rp {max_buy_idr:,.0f} untuk koin kandidat terkuat.
 5. Setiap koin di add_coins dan reconfigure_coins wajib menyertakan:
    strategy, buy_amount, allocation_reason, take_profit_pct, stop_loss_pct, target_buy_price, target_buy_reason, use_trailing_stop, trailing_stop_pct, use_dca, dca_max_orders, dca_step_pct, use_macro_trend, use_whale_radar, use_trailing_buy, trailing_buy_pct, use_autotune, activate, reason.
+   Gunakan profil Intraday Realistis: take_profit_pct 2.0-3.0%, stop_loss_pct 2.0-3.0%, use_trailing_stop true, trailing_stop_pct 1.2-1.5% agar profit lebih cepat terkunci di atas fee Indodax.
 
 BALAS HANYA JSON VALID TANPA MARKDOWN:
 {{
@@ -1383,12 +1384,12 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
       "strategy": "Gemini AI",
       "buy_amount": {sample_amt},
       "allocation_reason": "Likuiditas utama & momentum teknikal sehat.",
-      "take_profit_pct": 4.5,
-      "stop_loss_pct": 3.0,
+      "take_profit_pct": 2.5,
+      "stop_loss_pct": 2.5,
       "target_buy_price": {sample_price},
       "target_buy_reason": "Level bid optimal di bawah harga saat ini.",
       "use_trailing_stop": true,
-      "trailing_stop_pct": 2.0,
+      "trailing_stop_pct": 1.3,
       "use_dca": false,
       "dca_max_orders": 2,
       "dca_step_pct": 3.0,
@@ -1499,10 +1500,10 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             "buy_amount": buy_amt,
             "allocation_pct": alloc_pct,
             "allocation_reason": str(item.get("allocation_reason") or item.get("reason") or "Alokasi modal adaptif sesuai profil risiko koin.").strip(),
-            "take_profit_pct": round(max(2.5, min(15.0, float(item.get("take_profit_pct") or 5.0))), 2),
-            "stop_loss_pct": round(max(2.0, min(8.0, float(item.get("stop_loss_pct") or 3.0))), 2),
+            "take_profit_pct": round(max(1.8, min(8.0, float(item.get("take_profit_pct") or 2.5))), 2),
+            "stop_loss_pct": round(max(1.8, min(6.0, float(item.get("stop_loss_pct") or 2.5))), 2),
             "use_trailing_stop": 1 if item.get("use_trailing_stop", True) else 0,
-            "trailing_stop_pct": round(max(1.5, min(5.0, float(item.get("trailing_stop_pct") or 2.0))), 2),
+            "trailing_stop_pct": round(max(1.0, min(3.5, float(item.get("trailing_stop_pct") or 1.3))), 2),
             "use_dca": 1 if item.get("use_dca", False) else 0,
             "dca_max_orders": max(1, min(5, int(item.get("dca_max_orders") or 3))),
             "dca_step_pct": round(max(2.0, min(8.0, float(item.get("dca_step_pct") or 3.0))), 2),
@@ -1668,10 +1669,10 @@ BALAS HANYA JSON VALID TANPA MARKDOWN:
             "strategy": "Gemini AI",
             "buy_amount": default_amt,
             "allocation_reason": "Auto-aktivasi kandidat terkuat agar desk aktif berdagang.",
-            "take_profit_pct": 4.0,
-            "stop_loss_pct": 3.0,
+            "take_profit_pct": 2.5,
+            "stop_loss_pct": 2.5,
             "use_trailing_stop": True,
-            "trailing_stop_pct": 2.0,
+            "trailing_stop_pct": 1.3,
             "use_dca": False,
             "use_macro_trend": False,
             "use_whale_radar": True,
