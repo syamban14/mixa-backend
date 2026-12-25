@@ -161,13 +161,14 @@ def _finalize_sell_record(
     state.entry_price, state.highest_price_since_buy, state.last_buy_time, state.total_idr_invested, state.dca_completed_orders = 0.0, 0.0, 0.0, 0.0, 0
     last_sell_times[mem_key] = time.time()
     coin_entry_fee_pct.pop(mem_key, None)
+    qty_str = f"{float(amount_to_sell):.8f}".rstrip("0").rstrip(".") if float(amount_to_sell or 0.0) > 0 else str(amount_to_sell)
     db_session.add(
         TradeHistory(
             user_id=user_id,
             symbol=symbol_indodax,
             action="SELL",
             price=exit_price,
-            nominal=f"{amount_to_sell} {koin_utama}",
+            nominal=f"{qty_str} {koin_utama}",
             pnl_pct=net_pnl,
         )
     )

@@ -195,6 +195,43 @@ class TestHistoryPnlIdrAndIntraday(unittest.TestCase):
         self.assertEqual(q_res["tp_pct"], 2.0)
         self.assertEqual(q_res["sl_pct"], 2.0)
 
+    def test_scientific_notation_coin_quantity_btc_matching(self):
+        self.assertAlmostEqual(api._extract_trade_value_idr(926_100_000.0, "1.15E-05 BTC"), 10650.15, places=2)
+
+        now = get_wib_time()
+        db = self.SessionLocal()
+        db.add_all([
+            TradeHistory(
+                user_id=self.uid,
+                symbol="BTC/IDR",
+                action="BUY",
+                price=910_853_000.0,
+                nominal="Rp 10,475",
+                pnl_pct=None,
+                timestamp=now - timedelta(hours=2),
+            ),
+            TradeHistory(
+                user_id=self.uid,
+                symbol="BTC/IDR",
+                action="SELL",
+                price=926_100_000.0,
+                nominal="1.15e-05 BTC",
+                pnl_pct=1.12,
+                timestamp=now - timedelta(hours=1),
+            ),
+        ])
+        db.commit()
+        db.close()
+
+        hist = api.get_trade_history("BTC/IDR", user_id=self.uid)
+        sell_row = hist[0]
+        self.assertEqual(sell_row["pnl_source"], "matched_buy")
+        self.assertAlmostEqual(sell_row["value_idr"], 10650.15, places=2)
+        self.assertAlmostEqual(sell_row["cost_basis_idr"], 10475.0, places=2)
+        self.assertAlmostEqual(sell_row["pnl_idr"], 175.15, places=2)
+        self.assertAlmostEqual(sell_row["pnl_pct"], 1.67, places=2)
+        self.assertAlmostEqual(sell_row["buy_price"], 910_853_000.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

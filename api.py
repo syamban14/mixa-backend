@@ -848,7 +848,7 @@ def _extract_trade_value_idr(price: float, nominal: str) -> float:
         if rp_match:
             val_idr = _parse_rupiah_nominal(f"Rp {rp_match.group(1)}")
         elif not re.search(r"(?i)\b(?:rp|idr|manual)\b", raw_nom) and float(price or 0.0) > 0.0:
-            m = re.search(r"([0-9]+(?:\.[0-9]+)?)", raw_nom.replace(",", ""))
+            m = re.search(r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)", raw_nom.replace(",", ""))
             if m:
                 try:
                     qty = float(m.group(1))
